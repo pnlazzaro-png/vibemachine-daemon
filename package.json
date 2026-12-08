@@ -2,7 +2,7 @@
   "name": "vibemachine-daemon",
   "version": "0.2.0",
   "type": "module",
-  "description": "Vibe Machine daemon: runs Claude Code, Codex and Antigravity (Gemini) sessions on your Mac and streams them to the Vibe Machine iPhone app.",
+  "description": "Vibe Machine daemon: runs Claude Code, Codex and Gemini sessions on your Mac and streams them to the Vibe Machine iPhone app.",
   "keywords": [
     "claude",
     "claude-code",

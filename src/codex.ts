@@ -142,14 +142,14 @@ export const ACP_AGENTS: Record<AcpAgent["id"], AcpAgent> = {
   },
   antigravity: {
     id: "antigravity",
-    name: "Antigravity",
+    name: "Gemini",
     command: () => ({ command: antigravityBin() ?? "agy", args: ["acp"] }),
     mode: antigravityMode,
     effortOption: "thought_level",
     efforts: ["low", "medium", "high", "xhigh"],
     signedIn: () => antigravityBin() !== null && (seenSignedIn.get("antigravity") ?? acpCatalog("antigravity").models.length > 0),
-    notSignedIn: "Antigravity isn't signed in on this Mac. On the Mac, run agy acp --login in a terminal (your own Google account), then send the prompt again.",
-    signInHint: "On the Mac, install Google's Antigravity CLI and run agy acp --login with your own Google account.",
+    notSignedIn: "Gemini isn't signed in on this Mac. On the Mac, run agy acp --login in a terminal (your own Google account), then send the prompt again.",
+    signInHint: "Gemini runs through Google's Antigravity CLI. On the Mac, install it and run agy acp --login with your own Google account.",
     ledger: "turns",
   },
 };

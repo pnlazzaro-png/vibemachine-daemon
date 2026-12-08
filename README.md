@@ -2,7 +2,7 @@
 
 The daemon for [Vibe Machine](https://getvibemachine.com), an iPhone cockpit
 for the coding agent on your Mac. It runs on your Mac, starts Claude Code,
-Codex or Google's Antigravity (Gemini) sessions when your phone asks, and
+Codex or Gemini (through Google's Antigravity) sessions when your phone asks, and
 streams each one to the app: the replies, the tool calls, the permission
 prompts you answer from the phone, the commits and builds, before-and-after
 screenshots, and a live view of the iOS simulator that takes your touches.
@@ -121,7 +121,7 @@ as bytes in the stream, and the database gives its free space back between
 turns. The Stats page reads the usage figures in every
 Claude Code transcript on the Mac (`~/.claude/projects`) and Codex's session
 files (`~/.codex/sessions`), from the terminal, the desktop app and Vibe
-Machine alike, plus the turns this daemon runs through Antigravity; those
+Machine alike, plus the turns this daemon runs through Gemini; those
 figures stay on the Mac and the phone.
 
 ## Settings
@@ -179,9 +179,9 @@ before-and-after screenshots carry on.
 ## Security notes
 
 The daemon runs whichever coding agent you choose (Claude Code, Codex or
-Antigravity) as you, in your repos, with the permission mode you choose; the
+Gemini) as you, in your repos, with the permission mode you choose; the
 phone can switch a session's mode, including to **No ask** (`bypassPermissions`),
-which for Codex and Antigravity means the daemon automatically approves every
+which for Codex and Gemini means the daemon automatically approves every
 tool permission request the agent sends. If you use Codex without
 `CODEX_ACP_BIN`, the daemon starts the pinned `@agentclientprotocol/codex-acp`
 adapter via `npx -y`. Anything else running as your user on the Mac could reach

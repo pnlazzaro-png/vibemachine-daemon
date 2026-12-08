@@ -208,7 +208,7 @@ test("codex: its plan is said as the todo list, whole each time", () => {
   assert.deepEqual((again.input as Json).todos, []);
 });
 
-// ---------------------------------------------------------------- Antigravity (Gemini), the same driver
+// ---------------------------------------------------------------- Gemini, the same driver
 
 test("antigravity: a recorded session reads as a Claude Code turn would, under its own name", { skip: skipMissingSpike("antigravity-1.5.25-turns.jsonl") }, () => {
   const { turns } = replay("antigravity-1.5.25-turns.jsonl", new CodexLines("session-1", "/repo", "gemini-4-hydrogen", "default", "1.5.25", "antigravity"));
@@ -242,7 +242,7 @@ test("antigravity: an edit shows what it changes before the diff arrives; a fail
 
 test("antigravity: its modes, its effort option, its name", () => {
   assert.deepEqual(["default", "plan", "acceptEdits", "auto", "bypassPermissions", "dontAsk", undefined].map(antigravityMode), ["default", "plan", "accept-edits", "auto", "auto", "auto", "default"]);
-  assert.equal(acpAgent("antigravity")?.name, "Antigravity");
+  assert.equal(acpAgent("antigravity")?.name, "Gemini");
   assert.equal(acpAgent("claude"), null);
   assert.equal(acpAgent(null), null);
   const said = { configOptions: [

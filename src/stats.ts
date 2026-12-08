@@ -329,7 +329,7 @@ export function statsReport(store: Store, q: StatsQuery, clockMs = Date.now(), p
       }
     }
     if (!row && !five && !seven) return [];
-    return [{ id, name: id === "claude" ? "Claude Code" : id === "codex" ? "Codex" : "Antigravity", cost_usd: row?.cost_usd ?? 0, tokens: row?.tokens ?? 0, requests: row?.requests ?? 0, sessions: row?.sessions ?? 0, five_hour: five, seven_day: seven, at }];
+    return [{ id, name: id === "claude" ? "Claude Code" : id === "codex" ? "Codex" : "Gemini", cost_usd: row?.cost_usd ?? 0, tokens: row?.tokens ?? 0, requests: row?.requests ?? 0, sessions: row?.sessions ?? 0, five_hour: five, seven_day: seven, at }];
   });
 
   return {

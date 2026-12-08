@@ -371,19 +371,19 @@ function gitRepos(dir: string): number {
 
 /** Every check the phone's first run depends on. */
 export async function doctor(store: Store): Promise<Check[]> {
-  // Any one agent is enough: Claude Code, Codex or Antigravity. None of them is required of itself.
+  // Any one agent is enough: Claude Code, Codex or Gemini. None of them is required of itself.
   const claude = claudeCheck();
   const codex = codexCheck();
   // Antigravity's sign-in is in the Keychain: asking it to open a conversation is how it is known.
   if (antigravityBin()) await refreshOffer(true, "antigravity");
-  const ready = [claude.ok ? "Claude Code" : null, codexSignedIn() && codex.ok ? "Codex" : null, ACP_AGENTS.antigravity.signedIn() ? "Antigravity" : null].filter((a): a is string => a !== null);
+  const ready = [claude.ok ? "Claude Code" : null, codexSignedIn() && codex.ok ? "Codex" : null, ACP_AGENTS.antigravity.signedIn() ? "Gemini" : null].filter((a): a is string => a !== null);
   const checks: Check[] = [
     nodeCheck(),
     {
       ok: ready.length > 0,
       what: "An agent",
       found: ready.length > 0 ? `${ready.join(", ")} ready` : "none is installed and signed in",
-      fix: "the phone needs at least one coding agent on this Mac, signed in with your own account: Claude Code (run claude), Codex (codex login) or Antigravity (agy acp --login)",
+      fix: "the phone needs at least one coding agent on this Mac, signed in with your own account: Claude Code (run claude), Codex (codex login) or Gemini (Google's Antigravity CLI: agy acp --login)",
     },
     // With another agent ready, Claude Code's absence is no fault; installed but signed out is worth a word.
     claude.ok || ready.length === 0 ? { ...claude, optional: true } : /not found/.test(claude.found) ? { ok: true, what: "Claude Code", found: "not installed (optional: another agent is ready)" } : { ...claude, optional: true },
@@ -444,7 +444,7 @@ export async function doctor(store: Store): Promise<Check[]> {
   }
   // Another agent, if it is set up: nothing is wrong when it isn't.
   checks.push(codex);
-  checks.push({ ok: true, what: "Antigravity", found: ACP_AGENTS.antigravity.signedIn() ? "signed in: the phone can start Antigravity (Gemini) sessions" : antigravityBin() ? "installed, not signed in (optional: agy acp --login to offer Gemini on the phone)" : "not installed (optional: Google's Antigravity CLI, then agy acp --login, to offer Gemini on the phone)" });
+  checks.push({ ok: true, what: "Gemini", found: ACP_AGENTS.antigravity.signedIn() ? "signed in: the phone can start Gemini sessions" : antigravityBin() ? "Antigravity installed, not signed in (optional: agy acp --login to offer Gemini on the phone)" : "not installed (optional: Google's Antigravity CLI, then agy acp --login, to offer Gemini on the phone)" });
   const ffmpeg = ffmpegAvailable();
   checks.push({ ok: ffmpeg, optional: true, what: "ffmpeg", found: ffmpeg ? "found" : "not found", fix: "videos sent from the phone reach Claude as sheets of their frames with ffmpeg (brew install ffmpeg); without it they go by their path only" });
   return checks;
@@ -824,5 +824,5 @@ export function uninstall(opts: { purge?: boolean; dryRun?: boolean } = {}): voi
   }
   say(`\nThe phone's pairing ends with the daemon; in the app, Settings → Forget this Mac.`);
   if (installKind() === "package") say(`To remove the command itself: npm uninstall -g ${PACKAGE}`);
-  say(`Your coding agents (Claude Code, Codex, Antigravity) and their own sessions are untouched.`);
+  say(`Your coding agents (Claude Code, Codex, Gemini) and their own sessions are untouched.`);
 }
