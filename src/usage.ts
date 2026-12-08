@@ -8,11 +8,14 @@
 // (with the commands that commit, build, test and ship, and how they went),
 // interrupts and turn times. Files are read from where the last scan left
 // off, so after the first pass only appended lines cost anything.
+//
+// Codex's calls are in the same ledger, read from Codex's own session files (codexusage.ts).
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Store } from "./db.js";
+import { applyCodexLine, newCodexFile, type CodexFile, type CodexLimits } from "./codexusage.js";
 import { costOf } from "./pricing.js";
 
 /** How long the scan reads before letting the event loop run. */
@@ -27,6 +30,8 @@ export type Stage = "commit" | "build" | "test" | "archive" | "testflight" | "de
 export interface LedgerEvents {
   /** New lines were read; the phone's stats are stale. */
   changed: [];
+  /** A Codex session file said where the plan's limits stand (newly written lines only, not old history). */
+  codexLimits: [CodexLimits];
 }
 
 interface SessionSeen {
@@ -101,7 +106,7 @@ export function projectRoot(cwd: string): string {
   return root;
 }
 
-function titleFrom(text: string): string | null {
+export function titleFrom(text: string): string | null {
   const first = text.trim().split("\n").find((l) => l.trim()) ?? "";
   if (!first) return null;
   return first.length > 72 ? first.slice(0, 71).trimEnd() + "…" : first;
@@ -111,17 +116,27 @@ function num(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
+const CLAUDE_ROOT = path.join(os.homedir(), ".claude", "projects");
+/** Limits older than this when read are history (a first scan, a file caught up on), not news for the gauge. */
+const LIMITS_NEWS_MS = 10 * 60 * 1000;
+
 export class UsageLedger extends EventEmitter<LedgerEvents> {
   private watcher: fs.FSWatcher | null = null;
   private timer: NodeJS.Timeout | null = null;
   private pending: NodeJS.Timeout | null = null;
   private scanning: Promise<number> | null = null;
+  private codexWatcher: fs.FSWatcher | null = null;
+  /** Codex's session files, or null to leave them out. */
+  readonly codexRoot: string | null;
 
+  /** `codexRoot`: Codex's sessions folder. Left out, it is Codex's own beside Claude Code's own, and none beside a `root` given (a test's). */
   constructor(
     private readonly store: Store,
-    readonly root = path.join(os.homedir(), ".claude", "projects"),
+    readonly root = CLAUDE_ROOT,
+    codexRoot?: string | null,
   ) {
     super();
+    this.codexRoot = codexRoot !== undefined ? codexRoot : root === CLAUDE_ROOT ? path.join(process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex"), "sessions") : null;
   }
 
   /** The first scan, then the folder watched and a slow sweep in case the watch misses one. */
@@ -133,6 +148,14 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
     } catch (err) {
       console.error("usage: can't watch the transcripts:", err);
     }
+    try {
+      if (this.codexRoot && fs.existsSync(this.codexRoot)) {
+        this.codexWatcher = fs.watch(this.codexRoot, { recursive: true }, () => this.schedule());
+        this.codexWatcher.on("error", (err) => console.error("usage: watch failed:", err));
+      }
+    } catch (err) {
+      console.error("usage: can't watch Codex's sessions:", err);
+    }
     this.timer = setInterval(() => this.schedule(), 60_000);
     this.timer.unref();
   }
@@ -140,12 +163,19 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
   stop(): void {
     this.watcher?.close();
     this.watcher = null;
+    this.codexWatcher?.close();
+    this.codexWatcher = null;
     if (this.timer) clearInterval(this.timer);
     if (this.pending) clearTimeout(this.pending);
   }
 
+  /**
+   * A scan soon after a change, and no later for more changes coming: while one session writes
+   * without pause (a long turn), another's lines (a Codex turn's limits, for its gauge) are still
+   * read within a second and a half. It used to wait for a pause in every session at once.
+   */
   private schedule(): void {
-    if (this.pending) clearTimeout(this.pending);
+    if (this.pending) return;
     this.pending = setTimeout(() => {
       this.pending = null;
       void this.scan();
@@ -165,7 +195,7 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
         // Each file is read in one go, but between files the event loop gets a turn every so often, so
         // a first scan of a big ~/.claude doesn't hold up the phone's requests and stream.
         let since = Date.now();
-        for (const file of this.transcripts()) {
+        for (const file of [...this.transcripts(), ...this.codexFiles()]) {
           added += this.scanFile(file, daemonIds);
           if (Date.now() - since > SCAN_SLICE_MS) {
             await new Promise((resolve) => setImmediate(resolve));
@@ -205,6 +235,46 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
     return out;
   }
 
+  /** Codex's session files: `<year>/<month>/<day>/rollout-….jsonl`. */
+  private codexFiles(): string[] {
+    const out: string[] = [];
+    if (!this.codexRoot || !fs.existsSync(this.codexRoot)) return out;
+    const walk = (dir: string, depth: number) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        if (e.isFile() && e.name.endsWith(".jsonl")) out.push(p);
+        else if (e.isDirectory() && depth < 3) walk(p, depth + 1);
+      }
+    };
+    walk(this.codexRoot, 0);
+    return out;
+  }
+
+  /** What a Codex file has said so far (codexusage.ts), kept beside how far it has been read. */
+  private codexState(file: string, fresh: boolean): CodexFile {
+    const row = fresh ? undefined : (this.store.db.prepare(`SELECT thread, session_id, cwd, source, model, titled FROM codex_files WHERE path = ?`).get(file) as { thread: string | null; session_id: string | null; cwd: string | null; source: Source; model: string | null; titled: number } | undefined);
+    return row ? { thread: row.thread, sessionId: row.session_id, cwd: row.cwd, source: row.source, model: row.model, titled: row.titled === 1 } : newCodexFile();
+  }
+
+  /** A conversation the daemon started goes by the daemon's session id; rows kept under Codex's own id before that was known follow. */
+  private codexOwn(f: CodexFile): void {
+    if (!f.thread) return;
+    const db = this.store.db;
+    const own = (db.prepare(`SELECT id FROM sessions WHERE agent_thread = ?`).get(f.thread) as { id: string } | undefined)?.id ?? f.thread;
+    if (own === f.sessionId) return;
+    if (f.sessionId) {
+      for (const table of ["usage", "activity"]) db.prepare(`UPDATE ${table} SET session_id = ? WHERE session_id = ?`).run(own, f.sessionId);
+      db.prepare(`UPDATE OR REPLACE transcripts SET session_id = ? WHERE session_id = ?`).run(own, f.sessionId);
+    }
+    f.sessionId = own;
+  }
+
   private scanFile(file: string, daemonIds: Set<string>): number {
     let stat: fs.Stats;
     try {
@@ -216,6 +286,8 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
     const known = db.prepare(`SELECT offset, size, mtime FROM usage_files WHERE path = ?`).get(file) as { offset: number; size: number; mtime: number } | undefined;
     if (known && known.size === stat.size && known.mtime === stat.mtimeMs) return 0;
     let offset = known && known.offset <= stat.size ? known.offset : 0;
+    const codex = this.codexRoot !== null && file.startsWith(this.codexRoot + path.sep) ? this.codexState(file, offset === 0) : null;
+    const limits: CodexLimits[] = [];
     if (stat.size === offset) {
       db.prepare(`INSERT OR REPLACE INTO usage_files (path, offset, size, mtime) VALUES (?, ?, ?, ?)`).run(file, offset, stat.size, stat.mtimeMs);
       return 0;
@@ -244,7 +316,16 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
           } catch {
             continue;
           }
-          added += this.apply(line, file, daemonIds, seen);
+          if (codex) {
+            added += applyCodexLine(db, line, codex, (l) => limits.push(l));
+            // Its first line names the conversation: from there its rows go under the daemon's id for it.
+            if (line.type === "session_meta") this.codexOwn(codex);
+          } else added += this.apply(line, file, daemonIds, seen);
+        }
+        if (codex) {
+          this.codexOwn(codex);
+          db.prepare(`INSERT OR REPLACE INTO codex_files (path, thread, session_id, cwd, source, model, titled) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+            .run(file, codex.thread, codex.sessionId, codex.cwd, codex.source, codex.model, codex.titled ? 1 : 0);
         }
         db.exec("COMMIT");
       } catch (err) {
@@ -253,6 +334,8 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
       }
       offset += end + 1;
     }
+    const news = limits.at(-1);
+    if (news && Date.now() - Date.parse(news.at) < LIMITS_NEWS_MS) this.emit("codexLimits", news);
     db.prepare(`INSERT OR REPLACE INTO usage_files (path, offset, size, mtime) VALUES (?, ?, ?, ?)`).run(file, offset, stat.size, stat.mtimeMs);
     return added;
   }

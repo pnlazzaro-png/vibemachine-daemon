@@ -22,11 +22,13 @@ function sim(args: string[], timeoutMs: number): Promise<unknown> {
 /**
  * Wait up to `waitMs` for the simulator and take it for the daemon. True once held; false if
  * someone else kept it that long. Without the script (a checkout that doesn't ship it), always true.
+ * `pid`: whose lease it is. The live preview's hands hold it as their own helper's process, so they
+ * and a round (the daemon's own pid) take turns like anyone else.
  */
-export async function claim(label: string, waitMs: number): Promise<boolean> {
+export async function claim(label: string, waitMs: number, pid: number = process.pid): Promise<boolean> {
   if (!fs.existsSync(SCRIPT)) return true;
   try {
-    await sim(["claim", "--pid", String(process.pid), "--label", label, "--wait", String(waitMs / 1000), "--idle", String(ROUND_IDLE_S)], waitMs + 30_000);
+    await sim(["claim", "--pid", String(pid), "--label", label, "--wait", String(waitMs / 1000), "--idle", String(ROUND_IDLE_S)], waitMs + 30_000);
     return true;
   } catch {
     return false;

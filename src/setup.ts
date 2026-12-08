@@ -12,6 +12,8 @@ import https from "node:https";
 import { newPairingCode } from "./auth.js";
 import { ensureTls, lanAddress, localHostName, pairingLink, printQr } from "./lan.js";
 import { ffmpegAvailable } from "./video.js";
+import { ACP_AGENTS, adapterCommand, antigravityBin, CODEX_ACP, codexSignedIn, refreshOffer } from "./codex.js";
+import { helper as liveHelper } from "./live.js";
 import { createInterface } from "node:readline/promises";
 import { cliName, config, daemonRoot, defaultDataDir, envFile as configEnvFile, expandHome, packageVersion, toolPath } from "./config.js";
 import type { Store } from "./db.js";
@@ -89,6 +91,22 @@ function run(cmd: string, args: string[], timeoutMs = 15_000): { ok: boolean; ou
 function which(cmd: string): string | null {
   const r = run("/usr/bin/which", [cmd]);
   return r.ok && r.out ? r.out.split("\n")[0]! : null;
+}
+
+/** Whether Codex is signed in and its ACP adapter (CODEX_ACP_BIN, local codex-acp, or npx) is runnable on toolPath. */
+export function codexCheck(signedIn = codexSignedIn(), adapter = adapterCommand(), hasCommand: (cmd: string) => boolean = (c) => (path.isAbsolute(c) ? fs.existsSync(c) : which(c) !== null)): Check {
+  if (!signedIn) return { ok: true, what: "Codex", found: "not signed in (optional: install Codex and run codex login to offer it on the phone)" };
+  if (!hasCommand(adapter.command)) {
+    return {
+      ok: false,
+      optional: true,
+      what: "Codex",
+      found: `signed in, but its adapter runner (${adapter.command}) wasn't found on the daemon's PATH`,
+      fix: `install npm/npx on the Mac's PATH (with Node 24+), or install ${CODEX_ACP} and set CODEX_ACP_BIN in .env`,
+    };
+  }
+  const how = adapter.command === "npx" ? `via npx (${CODEX_ACP})` : adapter.command;
+  return { ok: true, what: "Codex", found: `signed in (${how}): the phone can start Codex sessions` };
 }
 
 /** What `claude auth status --json` says, if the CLI is there and signed in. */
@@ -353,7 +371,23 @@ function gitRepos(dir: string): number {
 
 /** Every check the phone's first run depends on. */
 export async function doctor(store: Store): Promise<Check[]> {
-  const checks: Check[] = [nodeCheck(), claudeCheck()];
+  // Any one agent is enough: Claude Code, Codex or Antigravity. None of them is required of itself.
+  const claude = claudeCheck();
+  const codex = codexCheck();
+  // Antigravity's sign-in is in the Keychain: asking it to open a conversation is how it is known.
+  if (antigravityBin()) await refreshOffer(true, "antigravity");
+  const ready = [claude.ok ? "Claude Code" : null, codexSignedIn() && codex.ok ? "Codex" : null, ACP_AGENTS.antigravity.signedIn() ? "Antigravity" : null].filter((a): a is string => a !== null);
+  const checks: Check[] = [
+    nodeCheck(),
+    {
+      ok: ready.length > 0,
+      what: "An agent",
+      found: ready.length > 0 ? `${ready.join(", ")} ready` : "none is installed and signed in",
+      fix: "the phone needs at least one coding agent on this Mac, signed in with your own account: Claude Code (run claude), Codex (codex login) or Antigravity (agy acp --login)",
+    },
+    // With another agent ready, Claude Code's absence is no fault; installed but signed out is worth a word.
+    claude.ok || ready.length === 0 ? { ...claude, optional: true } : /not found/.test(claude.found) ? { ok: true, what: "Claude Code", found: "not installed (optional: another agent is ready)" } : { ...claude, optional: true },
+  ];
   checks.push({ ok: fs.existsSync(configEnvFile), what: ".env", found: fs.existsSync(configEnvFile) ? configEnvFile : "missing", fix: "run `vibemachine setup` (it copies .env.example)" });
   const h = await health();
   const label = launchdLabel();
@@ -396,6 +430,21 @@ export async function doctor(store: Store): Promise<Check[]> {
   });
   const simctl = run("/usr/bin/xcrun", ["simctl", "help"], 10_000).ok;
   checks.push({ ok: simctl, optional: true, what: "Xcode", found: simctl ? "simctl available" : "no simctl", fix: "previews of iOS apps need Xcode and a booted simulator; web previews work without it" });
+  if (simctl) {
+    // The preview's Live page: two small helpers compiled on this Mac at first use (live.ts). Built
+    // here so a Mac that can't make them hears why from the doctor, not from a blank page on the phone.
+    const [picture, hands] = await Promise.all([liveHelper("vm-live"), liveHelper("vm-touch")]);
+    checks.push({
+      ok: picture !== null && hands !== null,
+      optional: true,
+      what: "Live simulator",
+      found: picture && hands ? "its picture and touch helpers build" : picture ? "the picture builds; the touch helper doesn't" : "its helpers don't build",
+      fix: "the preview's Live page (the simulator's screen on the phone, taking touches) needs Xcode's command line tools and the iOS simulator SDK: xcode-select --install, or open Xcode once. The preview keeps its stills without it",
+    });
+  }
+  // Another agent, if it is set up: nothing is wrong when it isn't.
+  checks.push(codex);
+  checks.push({ ok: true, what: "Antigravity", found: ACP_AGENTS.antigravity.signedIn() ? "signed in: the phone can start Antigravity (Gemini) sessions" : antigravityBin() ? "installed, not signed in (optional: agy acp --login to offer Gemini on the phone)" : "not installed (optional: Google's Antigravity CLI, then agy acp --login, to offer Gemini on the phone)" });
   const ffmpeg = ffmpegAvailable();
   checks.push({ ok: ffmpeg, optional: true, what: "ffmpeg", found: ffmpeg ? "found" : "not found", fix: "videos sent from the phone reach Claude as sheets of their frames with ffmpeg (brew install ffmpeg); without it they go by their path only" });
   return checks;
@@ -775,5 +824,5 @@ export function uninstall(opts: { purge?: boolean; dryRun?: boolean } = {}): voi
   }
   say(`\nThe phone's pairing ends with the daemon; in the app, Settings → Forget this Mac.`);
   if (installKind() === "package") say(`To remove the command itself: npm uninstall -g ${PACKAGE}`);
-  say(`Claude Code and its own sessions (~/.claude) are untouched.`);
+  say(`Your coding agents (Claude Code, Codex, Antigravity) and their own sessions are untouched.`);
 }

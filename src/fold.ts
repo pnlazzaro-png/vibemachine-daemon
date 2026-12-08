@@ -79,14 +79,16 @@ export function helper(): Promise<string | null> {
     try {
       const xcode = await developerDir();
       const source = fs.readFileSync(SOURCE);
-      const hash = createHash("sha256").update(source).update(xcode).digest("hex").slice(0, 12);
+      const arch = process.arch === "x64" ? "x86_64" : "arm64";
+      const target = ["-sdk", "iphonesimulator", "clang", "-arch", arch, "-mios-simulator-version-min=17.0"];
+      const hash = createHash("sha256").update(source).update(xcode).update(target.join(" ")).digest("hex").slice(0, 12);
       const dir = path.join(config.dataDir, "bin");
       const bin = path.join(dir, `vm-hinge-${hash}`);
       if (fs.existsSync(bin)) return bin;
       fs.mkdirSync(dir, { recursive: true });
       for (const old of fs.readdirSync(dir)) if (old.startsWith("vm-hinge-")) fs.rmSync(path.join(dir, old), { force: true });
       const env = { ...process.env, PATH: toolPath, ...(xcode ? { DEVELOPER_DIR: xcode } : {}) };
-      await run("xcrun", ["-sdk", "iphonesimulator", "clang", "-arch", "arm64", "-mios-simulator-version-min=26.0", "-O2", "-fobjc-arc",
+      await run("xcrun", [...target, "-O2", "-fobjc-arc",
         "-o", `${bin}.tmp`, SOURCE, "-framework", "IOKit", "-framework", "CoreFoundation", "-framework", "Foundation", "-framework", "CoreMotion"], { env, timeout: 120_000 });
       await run("codesign", ["-f", "-s", "-", `${bin}.tmp`], { env, timeout: 30_000 });
       fs.renameSync(`${bin}.tmp`, bin);
@@ -138,6 +140,8 @@ export async function orientation(udid: string): Promise<Orientation | null> {
 /** A display as devicectl lists it: the integrated ones only. */
 export interface Display {
   name: string;
+  /** Its `uniqueId`: what the simulator's own touchscreen for it is filed under (vm-touch). */
+  id: string;
   active: boolean;
   backlight: string;
   area: number;
@@ -152,12 +156,36 @@ export function parseDisplays(result: unknown): Display[] {
       const backlight = typeof d.backlightState === "string" ? d.backlightState : "unknown";
       // Some runtimes omit "active"; a lit backlight stands in for it then.
       const active = typeof d.active === "boolean" ? d.active : backlight !== "off" && backlight !== "unknown";
-      return { name: String(d.name), active, backlight, area: (size[0] ?? 0) * (size[1] ?? 0) };
+      return { name: String(d.name), id: typeof d.uniqueId === "string" ? d.uniqueId : "", active, backlight, area: (size[0] ?? 0) * (size[1] ?? 0) };
     });
 }
 
 export async function displays(udid: string): Promise<Display[]> {
   return parseDisplays(await devicectl(["device", "info", "displays", "-d", udid]));
+}
+
+/** A backlight that is on but dimmed and deaf to touches: the cover screen just after the Duo is shut. */
+export function asleep(d: Display): boolean {
+  return /inactive/.test(d.backlight);
+}
+
+/**
+ * The display that is showing now, for the live picture and the finger on it: lit, an awake one
+ * before a dimmed one (both are lit for a moment as the hinge moves), then the larger. Null when
+ * none is, or the list can't be read.
+ */
+export function showingOf(list: Display[]): Display | null {
+  const lit = list.filter((d) => d.active && d.backlight !== "off" && d.backlight !== "unknown" && !/is off/.test(d.backlight));
+  lit.sort((a, b) => Number(asleep(a)) - Number(asleep(b)) || b.area - a.area);
+  return lit[0] ?? null;
+}
+
+export async function showing(udid: string): Promise<Display | null> {
+  try {
+    return showingOf(await displays(udid));
+  } catch {
+    return null;
+  }
 }
 
 /** The display showing the app once it has settled: the cover (the smaller panel) when closed, the inner otherwise, with its backlight on. */
@@ -178,6 +206,30 @@ export async function litDisplay(udid: string, closed: boolean, timeoutMs = 5000
   }
 }
 
+/**
+ * Turn the simulator and wait for it to say it has; false if it didn't follow. Two ways, and each
+ * kind of simulator takes one: a foldable only Device Hub's event (the helper's), which a plain
+ * iPhone ignores; a plain iPhone only devicectl's own command, which a foldable ignores (both as
+ * found on Xcode 27.1). `hinged` says which to try first; the other is tried if that one didn't take.
+ */
+export async function setOrientation(udid: string, want: Orientation, hinged = true): Promise<boolean> {
+  if ((await orientation(udid)) === want) return true;
+  const byHelper = () => spawnHelper(udid, ["orient", want]).then(() => undefined);
+  const byDevicectl = () => devicectl(["device", "orientation", "set", "-d", udid, DEVICECTL_NAMES[want]]).then(() => undefined, () => undefined);
+  const [first, second] = hinged ? [byHelper, byDevicectl] : [byDevicectl, byHelper];
+  await first();
+  for (let i = 0; i < 4; i++) {
+    if ((await orientation(udid)) === want) return true;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  await second();
+  for (let i = 0; i < 12; i++) {
+    if ((await orientation(udid)) === want) return true;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
+}
+
 /** Move the simulator to `pose` and wait for the right screen to light; false if the hinge or the screen didn't follow. */
 export async function setPose(udid: string, pose: Pose): Promise<boolean> {
   // Half open is reached from open, as a hand does it: straight up from closed, the simulator keeps
@@ -188,12 +240,38 @@ export async function setPose(udid: string, pose: Pose): Promise<boolean> {
   }
   const moved = await spawnHelper(udid, ["set", String(pose.angle), "4"]);
   if (!moved.ok) return false;
-  if ((await orientation(udid)) !== pose.orientation) {
-    await spawnHelper(udid, ["orient", pose.orientation]);
-    for (let i = 0; i < 12 && (await orientation(udid)) !== pose.orientation; i++) await new Promise((r) => setTimeout(r, 250));
-    if ((await orientation(udid)) !== pose.orientation) return false;
-  }
+  if (!(await setOrientation(udid, pose.orientation))) return false;
   return (await litDisplay(udid, pose.angle === 0)) !== null;
+}
+
+// ---------------------------------------------------------------- a hand on it (the live preview's keys)
+
+/** What a hand does to the phone: the hinge a step shut or open, or a quarter turn either way. */
+export const MOVES = ["fold", "unfold", "left", "right"] as const;
+export type Move = (typeof MOVES)[number];
+
+export function isMove(v: unknown): v is Move {
+  return typeof v === "string" && (MOVES as readonly string[]).includes(v);
+}
+
+/** The hinge's three stops: shut, half open (Book and Desk), open flat. */
+const STOPS = [0, 90, 180];
+/** A quarter turn to the left (counterclockwise) at a time. */
+const TURNS: Orientation[] = ["portrait", "landscape-left", "pud", "landscape-right"];
+
+/**
+ * Where a move takes the simulator. `angle` null: no hinge (not a foldable), and only the turns
+ * apply. Null when the move goes nowhere (shut already, open already, no hinge to move).
+ */
+export function moved(from: { angle: number | null; orientation: Orientation }, move: Move): { angle: number | null; orientation: Orientation } | null {
+  if (move === "left" || move === "right") {
+    const at = Math.max(0, TURNS.indexOf(from.orientation));
+    return { angle: from.angle, orientation: TURNS[(at + (move === "left" ? 1 : 3)) % 4]! };
+  }
+  if (from.angle === null) return null;
+  const stop = STOPS.reduce((best, s) => (Math.abs(s - from.angle!) < Math.abs(best - from.angle!) ? s : best));
+  const next = STOPS[STOPS.indexOf(stop) + (move === "unfold" ? 1 : -1)];
+  return next === undefined ? null : { angle: next, orientation: from.orientation };
 }
 
 /** Where the simulator is now, to put it back after a round. */

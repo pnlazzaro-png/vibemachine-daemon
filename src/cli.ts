@@ -197,7 +197,7 @@ async function statsWithoutDaemon(args: string[]): Promise<void> {
     }
     await ledger.scan();
     printStats(range, statsReport(memory, q) as unknown as PrintableStats);
-    console.log(`\nRead from Claude Code's transcripts on this Mac (${ledger.root}); costs are at API list prices. Nothing was sent anywhere.`);
+    console.log(`\nRead from Claude Code's transcripts on this Mac (${ledger.root})${ledger.codexRoot && fs.existsSync(ledger.codexRoot) ? ` and Codex's sessions (${ledger.codexRoot})` : ""}; costs are at API list prices. Nothing was sent anywhere.`);
     console.log("The same on your iPhone, with every turn as it happens: https://getvibemachine.com");
   } finally {
     memory.close();
@@ -285,9 +285,11 @@ async function main(): Promise<void> {
       return;
     }
     if (cmd === "new") {
-      const [cwd, ...args] = rest;
+      // `vm new --agent codex <cwd> <prompt…>`: Claude Code unless it says.
+      const agent = rest[0] === "--agent" ? rest[1] : undefined;
+      const [cwd, ...args] = agent ? rest.slice(2) : rest;
       const { files, words } = splitFiles(args);
-      const { session } = (await call(key, "POST", "/sessions", { cwd: path.resolve(cwd ?? "."), prompt: words.join(" "), attachments: files.map(attachmentFrom) })) as { session: { id: string } };
+      const { session } = (await call(key, "POST", "/sessions", { cwd: path.resolve(cwd ?? "."), prompt: words.join(" "), attachments: files.map(attachmentFrom), ...(agent ? { agent } : {}) })) as { session: { id: string } };
       console.log(session.id);
       return;
     }

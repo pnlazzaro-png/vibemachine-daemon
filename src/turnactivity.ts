@@ -119,14 +119,15 @@ export function askBody(req: Line): string {
 }
 
 /** The five-hour window off a rate_limit_event, as the app reads it (StreamReducer's fiveHourUtilization). */
-export function sessionMeter(line: Record<string, unknown>): { utilization: number; resetsAt?: number } | null {
+export function sessionMeter(line: Record<string, unknown>): { utilization: number; resetsAt?: number; agent?: string } | null {
   if (line.type !== "rate_limit_event") return null;
   const info = line.rate_limit_info as Record<string, unknown> | undefined;
   const window = (info?.unifiedWindows as Record<string, unknown> | undefined)?.five_hour as Record<string, unknown> | undefined;
   const utilization = window?.utilization;
   if (typeof utilization !== "number" || !Number.isFinite(utilization)) return null;
   const resetsAt = typeof window?.resetsAt === "number" ? window.resetsAt : undefined;
-  return { utilization: Math.min(Math.max(utilization, 0), 1), ...(resetsAt !== undefined ? { resetsAt } : {}) };
+  // Another agent's reading is of another plan (ChatGPT's, Google's): it says whose, and is kept apart from Claude's.
+  return { utilization: Math.min(Math.max(utilization, 0), 1), ...(resetsAt !== undefined ? { resetsAt } : {}), ...(typeof line.agent === "string" && line.agent !== "claude" ? { agent: line.agent } : {}) };
 }
 
 /**

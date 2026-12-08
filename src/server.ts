@@ -7,6 +7,9 @@
 //   GET  /sessions/:id/events?since=&limit=
 //   POST /sessions                         {cwd, prompt, title?, model?, effort?, permission_mode?, attachments?}
 //   POST /sessions/:id/prompt              {prompt, attachments?: [{name, media_type, data (base64)}]}
+//   GET  /catalog?session_id=|cwd=|agent=  {models, commands, at}: what Claude Code offers there (catalog.ts), or Codex
+//   GET  /agents                           {agents: [{id, name, ready, note}]}: who can run a session on this Mac
+//   POST /sessions                         … `agent`: "claude" (default), "codex" or "antigravity"
 //   POST /sessions/:id/settings            {model?, effort?, permission_mode?} (null resets model/effort) → {session}
 //   POST /sessions/:id/permission          {request_id, behavior, message?, updated_permissions?, updated_input?}
 //   POST /sessions/:id/interrupt
@@ -30,8 +33,18 @@
 //   (any other route)                      404 {error, unknown_route: true, version, api, min_app_api}: this daemon doesn't have it
 //
 // WebSocket, client → server: {"type":"subscribe","session_id","since"} | {"type":"unsubscribe","session_id"}
+//   {"type":"live_start","session_id"}  the session's simulator, live: {"type":"live","state":"on","simulator"} then
+//                                         each picture as a binary message (a JPEG, upright), until
+//                                         {"type":"live","state":"off","reason"} or {"type":"live_stop"}
+//   {"type":"live_touch","phase":"down"|"move"|"up","x","y"}  a finger on that picture, in shares of its width and
+//                                         height; refused with {"type":"live","state":"held","reason"}
+//   {"type":"live_key","key":"home"|"return"|"delete"|…} or {"type":"live_key","text"}  a named key, or text typed
+//   {"type":"live_move","move":"fold"|"unfold"|"left"|"right"}  the simulator's hinge a step, or a quarter turn;
+//                                         {"type":"live","state":"stands","angle","orientation"} says how it stands
+//                                         (at the start and after a move; angle null: no hinge)
 // server → client: {"type":"hello","version","api","min_app_api","sessions"} | {"type":"session","session"} | {"type":"event","session_id","seq","ts","event"}
-//   | {"type":"meter","utilization","resets_at"} (the account's newest five-hour reading, from any session)
+//   | {"type":"meter","utilization","resets_at","agent"} (the newest five-hour reading of a plan, from any session:
+//     Claude's, or the ChatGPT plan Codex runs under when `agent` is "codex"; a session's gauge takes its own agent's)
 //                  | {"type":"backlog_done","session_id","seq"} | {"type":"stats_changed"} | {"type":"error","message"}
 import fs from "node:fs";
 import http from "node:http";
@@ -42,18 +55,24 @@ import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_VIDEO_BYTES, parseAttachment
 import { isVideo, poster } from "./video.js";
 import { authenticate, preauthenticate } from "./auth.js";
 import { EFFORT_LEVELS, RefusedError, UnavailableError } from "./claude.js";
-import { config, packageVersion } from "./config.js";
+import { config, packageVersion, toolPath } from "./config.js";
 import type { EventRow, Store } from "./db.js";
 import { saveDiagnostic } from "./diagnostics.js";
 import { Notifier, PUSH_KINDS, pushKinds } from "./notifier.js";
 import { STAGES, STAGE_STATUSES, type PipelineLine, type Stage, type StageStatus } from "./pipeline.js";
 import { clipPath, servedCopy } from "./preview.js";
 import { listProjects } from "./projects.js";
+import { Live, VIEWER_BEHIND_BYTES, type Viewer } from "./live.js";
+import { detectedPreview, projectConfig } from "./project.js";
+import { findDevice } from "./simulator.js";
 import { ensureTls, lanAddress, PairingGuard } from "./lan.js";
 import { apnsConfigured, environmentFrom, validToken } from "./push.js";
-import { PERMISSION_MODES, type SessionManager, BadRequestError } from "./sessions.js";
+import { AGENTS, PERMISSION_MODES, type SessionManager, BadRequestError } from "./sessions.js";
 import { statsReport } from "./stats.js";
 import { planUsage } from "./planusage.js";
+import { catalogFor } from "./catalog.js";
+import { execFile } from "node:child_process";
+import { ACP_AGENTS, acpAgent, acpCatalog, refreshOffer } from "./codex.js";
 import { trimForRelay } from "./trim.js";
 import type { UsageLedger } from "./usage.js";
 
@@ -61,7 +80,8 @@ const VERSION = packageVersion;
 /** The protocol the app and the daemon speak. Bump it when a change would break the other side;
  *  MIN_APP_API is the oldest app this daemon still serves (the app checks both, Core/Compatibility.swift). */
 /** 2 (2026-11-13): a permission's allow may carry `updated_input` (an `AskUserQuestion`'s answers). */
-export const API = 2;
+/** 3 (2026-12-04): the simulator live on the socket (`live_start`, `live_touch`; live.ts). */
+export const API = 3;
 export const MIN_APP_API = 1;
 /** The `/sessions/:id/<action>` routes; any other action is a route this daemon doesn't know. */
 const SESSION_ACTIONS = new Set(["events", "prompt", "settings", "permission", "interrupt", "stop", "preview", "pipeline", "archive"]);
@@ -89,9 +109,31 @@ function unknownRoute(method: string, pathname: string): HttpError {
 
 type Json = Record<string, unknown>;
 
+/**
+ * Whether Claude Code is installed and signed in here, as `claude auth status --json` says. No agent
+ * is taken for granted: a Mac may have Codex or Antigravity alone. Asked when the daemon starts and
+ * again (in the background) as the New session sheet opens, once the last answer is a minute old;
+ * until the first answer it is taken to be ready if the program is there.
+ */
+const claudeReady = { ready: path.isAbsolute(config.claudeBin) && fs.existsSync(config.claudeBin), at: 0, asking: false };
+function askClaude(): void {
+  if (process.env.NODE_TEST_CONTEXT !== undefined || claudeReady.asking || Date.now() - claudeReady.at < 60_000) return;
+  claudeReady.asking = true;
+  execFile(config.claudeBin, ["auth", "status", "--json"], { timeout: 15_000, env: { ...process.env, PATH: toolPath } }, (err, stdout) => {
+    claudeReady.asking = false;
+    claudeReady.at = Date.now();
+    try {
+      claudeReady.ready = (JSON.parse(String(stdout).slice(String(stdout).indexOf("{"))) as { loggedIn?: boolean }).loggedIn === true;
+    } catch {
+      // No answer to read: there if it ran at all (an older Claude Code has no such command), not if it couldn't be started.
+      claudeReady.ready = !err || (err as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  });
+}
+
 /** The five-hour reading as the phone's gauge takes it: utilization 0…1, the reset in unix seconds. */
-function meterMessage(meter: { utilization: number; resetsAt?: number }): string {
-  return JSON.stringify({ type: "meter", utilization: meter.utilization, resets_at: meter.resetsAt ?? null });
+function meterMessage(meter: { utilization: number; resetsAt?: number; agent?: string }): string {
+  return JSON.stringify({ type: "meter", utilization: meter.utilization, resets_at: meter.resetsAt ?? null, agent: meter.agent ?? "claude" });
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -178,8 +220,10 @@ function settable(body: Json, key: string): string | null | undefined {
   if (typeof v !== "string") throw new HttpError(400, `${key} must be a string or null`);
   return v.trim();
 }
-function effortOrThrow(value: string | null | undefined): string | null | undefined {
-  if (value && !(EFFORT_LEVELS as readonly string[]).includes(value)) throw new HttpError(400, `effort must be one of ${EFFORT_LEVELS.join(", ")}`);
+/** `agent`: whose levels. Codex has one Claude Code's `--effort` would refuse, Antigravity fewer. */
+function effortOrThrow(value: string | null | undefined, agent?: string | null): string | null | undefined {
+  const levels: readonly string[] = acpAgent(agent)?.efforts ?? EFFORT_LEVELS;
+  if (value && !levels.includes(value)) throw new HttpError(400, `effort must be one of ${levels.join(", ")}`);
   return value;
 }
 function attachmentsOrThrow(body: Json) {
@@ -303,6 +347,37 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
 
     if (url.pathname === "/sessions" && method === "GET") return sendJson(res, 200, { sessions: sessions.list() });
     if (url.pathname === "/projects" && method === "GET") return sendJson(res, 200, { projects: await listProjects() });
+    if (url.pathname === "/agents" && method === "GET") {
+      // Who can run a session here: each of the three once it is installed and signed in on this
+      // Mac, and none of them required. Antigravity's sign-in can't be seen from outside:
+      // while it isn't known to be signed in it is asked again (in the background) as the sheet opens.
+      void refreshOffer(false, "antigravity");
+      askClaude();
+      return sendJson(res, 200, { agents: [
+        { id: "claude", name: "Claude Code", ready: claudeReady.ready, note: claudeReady.ready ? null : "On the Mac, install Claude Code and run claude in a terminal to sign in with your own account." },
+        ...Object.values(ACP_AGENTS).map((a) => ({ id: a.id, name: a.name, ready: a.signedIn(), note: a.signedIn() ? null : a.signInHint })),
+      ] });
+    }
+    const asked = url.pathname === "/catalog" && method === "GET" ? acpAgent(url.searchParams.get("agent")) ?? acpAgent(sessions.get(url.searchParams.get("session_id") ?? "")?.agent) : null;
+    if (asked) {
+      // Asked of the agent in the background when there is nothing kept, or it has gone stale: this answer doesn't wait.
+      void refreshOffer(false, asked.id);
+      return sendJson(res, 200, acpCatalog(asked.id));
+    }
+    if (url.pathname === "/catalog" && method === "GET") {
+      // A session's folder, a repo's (the new-session sheet), or the folder the repos are in.
+      const session = url.searchParams.get("session_id");
+      const asked = session ? sessions.get(session)?.cwd : url.searchParams.get("cwd");
+      let cwd = config.projectsDir;
+      if (asked && fs.existsSync(config.projectsDir)) {
+        // As for a session's cwd: only a folder under PROJECTS_DIR is entered.
+        const root = fs.realpathSync(config.projectsDir);
+        const real = fs.existsSync(asked) ? fs.realpathSync(asked) : null;
+        if (real && (real === root || real.startsWith(root + path.sep)) && fs.statSync(real).isDirectory()) cwd = real;
+      }
+      const catalog = await catalogFor(cwd);
+      return sendJson(res, 200, catalog ?? { models: [], commands: [], at: null });
+    }
     if (url.pathname === "/stats" && method === "GET") {
       const instant = (key: string): string | null => {
         const v = url.searchParams.get(key);
@@ -432,8 +507,11 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       if (model && !MODEL_NAME.test(model)) throw new HttpError(400, "model must be a model name or alias");
       const attachments = attachmentsOrThrow(json);
       const prompt = attachments.length > 0 ? (optionalString(json, "prompt") ?? "") : requireString(json, "prompt");
-      const effort = effortOrThrow(optionalString(json, "effort"));
+      const agent = optionalString(json, "agent");
+      if (agent && !(AGENTS as readonly string[]).includes(agent)) throw new HttpError(400, `agent must be one of ${AGENTS.join(", ")}`);
+      const effort = effortOrThrow(optionalString(json, "effort"), agent);
       const row = await sessions.create({
+        ...(acpAgent(agent) ? { agent: acpAgent(agent)!.id } : {}),
         cwd: requireString(json, "cwd"),
         prompt,
         ...(optionalString(json, "title") ? { title: optionalString(json, "title")! } : {}),
@@ -474,7 +552,7 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
         const model = settable(json, "model");
         // To the CLI's argv when the child is next started, as on `POST /sessions`.
         if (model && !MODEL_NAME.test(model)) throw new HttpError(400, "model must be a model name or alias");
-        const effort = effortOrThrow(settable(json, "effort"));
+        const effort = effortOrThrow(settable(json, "effort"), sessions.get(id)?.agent);
         const permissionMode = optionalString(json, "permission_mode");
         if (permissionMode && !(PERMISSION_MODES as readonly string[]).includes(permissionMode)) throw new HttpError(400, `permission_mode must be one of ${PERMISSION_MODES.join(", ")}`);
         if (model === undefined && effort === undefined && !permissionMode) throw new HttpError(400, "nothing to change: give model, effort or permission_mode");
@@ -539,7 +617,8 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
   }
 
   // WebSocket feed
-  const wss = new WebSocketServer({ noServer: true });
+  // Client-to-server socket frames are small JSON control commands (subscribe, live_*); cap payload size.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
   server.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -556,9 +635,58 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, auth.deviceId));
   });
 
+  const live = new Live();
+  let lan: https.Server | null = null;
+  let closing = false;
+  const closeServer = server.close.bind(server);
+  // Stop live simulator helpers, WebSockets and the Wi-Fi listener right away: an open socket
+  // would otherwise keep http.Server from emitting `close` before shutdown exits, stranding
+  // vm-live / vm-touch and the simulator lease.
+  server.close = ((cb?: (err?: Error) => void) => {
+    if (!closing) {
+      closing = true;
+      live.stopAll();
+      for (const ws of wss.clients) ws.terminate();
+      wss.close();
+      if (lan) {
+        lan.close();
+        lan.closeAllConnections?.();
+      }
+      server.closeAllConnections?.();
+    }
+    return closeServer(cb);
+  }) as typeof server.close;
+
   wss.on("connection", (ws: WebSocket, deviceId: string) => {
     const sub = { deviceId, sessions: new Set<string>(), lastPong: Date.now() };
     subscriptions.set(ws, sub);
+    // The simulator this phone is watching live, if any: one at a time.
+    let watching: { udid: string; viewer: Viewer } | null = null;
+    let watchGen = 0;
+    const say = (o: Json) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o)); };
+    const stopWatching = () => {
+      watchGen++;
+      if (!watching) return;
+      live.of(watching.udid).leave(watching.viewer);
+      watching = null;
+    };
+    const startWatching = async (cwd: string) => {
+      stopWatching();
+      const gen = watchGen;
+      const name = projectConfig(cwd).preview?.simulator ?? detectedPreview(cwd)?.simulator ?? "iPhone Duo";
+      const device = await findDevice(name).catch(() => null);
+      if (ws.readyState !== WebSocket.OPEN || watching || watchGen !== gen) return;
+      if (!device || device.state !== "Booted") return say({ type: "live", state: "off", reason: `The ${name} simulator isn't running on the Mac.` });
+      const viewer: Viewer = {
+        // A phone that is behind misses pictures rather than seeing old ones late.
+        frame: (f) => { if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < VIEWER_BEHIND_BYTES) ws.send(f.jpeg, { binary: true }); },
+        ended: (reason) => { if (watching?.viewer === viewer) watching = null; say({ type: "live", state: "off", reason }); },
+        stands: (stance) => say({ type: "live", state: "stands", angle: stance.angle, orientation: stance.orientation }),
+      };
+      watching = { udid: device.udid, viewer };
+      say({ type: "live", state: "on", simulator: device.name });
+      await live.of(device.udid).watch(viewer);
+    };
     ws.on("pong", () => { sub.lastPong = Date.now(); });
     ws.send(JSON.stringify({ type: "hello", ...versionFields(), sessions: sessions.list() }));
     ws.on("message", (data) => {
@@ -591,17 +719,40 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
         ws.send(JSON.stringify({ type: "backlog_done", session_id: sessionId, seq: sessions.get(sessionId)?.last_seq ?? 0, pending }));
         // The gauge's reading for the account, after the backlog: the session's own history may only
         // hold a reading from a window that has since reset, which would put the needle at zero.
-        const meter = sessions.latestMeter();
+        const meter = sessions.latestMeter(sessions.get(sessionId)?.agent);
         if (meter) ws.send(meterMessage(meter));
       } else if (msg.type === "unsubscribe" && sessionId) {
         subscriptions.get(ws)?.sessions.delete(sessionId);
+      } else if (msg.type === "live_start" && sessionId) {
+        const row = sessions.get(sessionId);
+        if (!row) return say({ type: "error", message: "no such session" });
+        void startWatching(row.cwd);
+      } else if (msg.type === "live_stop") {
+        stopWatching();
+      } else if (msg.type === "live_key") {
+        if (!watching) return;
+        void live.of(watching.udid).key(msg.key, msg.text).then((r) => {
+          if (!r.ok && r.reason !== "not a key") say({ type: "live", state: "held", reason: r.reason });
+        });
+      } else if (msg.type === "live_move") {
+        if (!watching) return;
+        void live.of(watching.udid).move(msg.move).then((r) => {
+          if (!r.ok && r.reason !== "not a move") say({ type: "live", state: "held", reason: r.reason });
+        });
+      } else if (msg.type === "live_touch") {
+        if (!watching) return;
+        const first = msg.phase === "down";
+        void live.of(watching.udid).touch(msg.phase, msg.x, msg.y).then((r) => {
+          // Said at the finger's landing only: a drag refused would say it sixty times a second.
+          if (!r.ok && first) say({ type: "live", state: "held", reason: r.reason });
+        });
       } else if (msg.type === "ping") {
         // The app's own ping is as good as a pong: it is there.
         sub.lastPong = Date.now();
         ws.send(JSON.stringify({ type: "pong" }));
       }
     });
-    ws.on("close", () => subscriptions.delete(ws));
+    ws.on("close", () => { stopWatching(); subscriptions.delete(ws); });
   });
 
   sessions.on("event", (row) => {
@@ -661,12 +812,16 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
   });
   server.listen(config.port, config.host, () => {
     console.log(`Vibe Machine daemon ${VERSION} on http://${config.host}:${config.port} (data: ${config.dataDir})`);
+    // Each other agent's models for the New session sheet, before any session of its has run here.
+    void refreshOffer(false, "codex");
+    void refreshOffer(false, "antigravity");
+    askClaude();
   });
   // The same routes on the Wi-Fi, over HTTPS with the pinned certificate.
   if (config.lan) {
     try {
       const tls = ensureTls();
-      const lan = https.createServer({ key: tls.key, cert: tls.cert });
+      lan = https.createServer({ key: tls.key, cert: tls.cert });
       lan.on("request", (req, res) => {
         viaLan.add(req);
         server.emit("request", req, res);
@@ -674,10 +829,9 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       lan.on("upgrade", (req, socket, head) => server.emit("upgrade", req, socket, head));
       lan.on("error", (err: NodeJS.ErrnoException) => {
         console.error(`lan: port ${config.lanPort} ${err.code === "EADDRINUSE" ? "is in use (set LAN_PORT in .env)" : `failed: ${err.message}`}; trying again in ${RETRY_LISTEN_MS / 1000} s`);
-        setTimeout(() => lan.listen(config.lanPort, "::"), RETRY_LISTEN_MS);
+        setTimeout(() => lan?.listen(config.lanPort, "::"), RETRY_LISTEN_MS);
       });
       lan.listen(config.lanPort, "::", () => console.log(`on the Wi-Fi at ${lanAddress()} (certificate ${tls.fingerprint.slice(0, 16)}…)`));
-      server.on("close", () => lan.close());
     } catch (err) {
       console.error("lan: couldn't start the Wi-Fi listener:", err);
     }

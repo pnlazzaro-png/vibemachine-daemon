@@ -1,10 +1,11 @@
 # vibemachine
 
 The daemon for [Vibe Machine](https://getvibemachine.com), an iPhone cockpit
-for Claude Code. It runs on your Mac, starts Claude Code sessions when your
-phone asks, and streams each one to the app: the replies, the tool calls,
-the permission prompts you answer from the phone, the commits and builds,
-and screenshots of what changed.
+for the coding agent on your Mac. It runs on your Mac, starts Claude Code,
+Codex or Google's Antigravity (Gemini) sessions when your phone asks, and
+streams each one to the app: the replies, the tool calls, the permission
+prompts you answer from the phone, the commits and builds, before-and-after
+screenshots, and a live view of the iOS simulator that takes your touches.
 
 ![Vibe Machine on an iPhone Duo: the stream on the left, where Claude waits for permission to run a build command, and a before-and-after of the app on the right](https://getvibemachine.com/img/shots/cockpit-waiting.webp)
 
@@ -16,7 +17,9 @@ npx vibemachine-daemon stats week    # or today, month, year, all
 ```
 
 Vibe Machine is independent and is not affiliated with, endorsed by or
-sponsored by Anthropic. Claude and Claude Code are trademarks of Anthropic.
+sponsored by Anthropic, OpenAI or Google. Claude and Claude Code are trademarks
+of Anthropic; Codex and ChatGPT are trademarks of OpenAI; Antigravity and
+Gemini are trademarks of Google.
 
 ## What you need
 
@@ -27,9 +30,12 @@ sponsored by Anthropic. Claude and Claude Code are trademarks of Anthropic.
   turns a sleeping Mac doesn't answer the phone. On a desktop, turn on "Wake
   for network access" (System Settings, Energy); a laptop with its lid shut
   is asleep.
-- **Claude Code**, installed and signed in with your own account: run
-  `claude` once in a terminal and sign in. The daemon runs that same,
-  unmodified `claude`; it never sees, stores or forwards your credentials.
+- **One coding agent**, installed and signed in with your own account. Any
+  one of the three is enough, and you can have more: **Claude Code** (run
+  `claude` once in a terminal and sign in), **Codex** (`codex login`), or
+  Google's **Antigravity** CLI (`agy acp --login`). The daemon runs that
+  same, unmodified program; it never sees, stores or forwards your
+  credentials. `vibemachine doctor` says which are ready.
 - Your repos in one folder (`~/dev` by default; `PROJECTS_DIR` changes it).
 - Optional: **Tailscale** on the Mac and the phone, to reach the Mac away
   from home. Without it the phone finds the Mac on the same Wi-Fi.
@@ -113,9 +119,10 @@ fragments go after a day, attachments and crash reports after thirty days,
 and logs roll at 10 MB. Screenshots Claude reads are kept as pictures, not
 as bytes in the stream, and the database gives its free space back between
 turns. The Stats page reads the usage figures in every
-Claude Code transcript on the Mac (`~/.claude/projects`), from the terminal,
-the desktop app and Vibe Machine alike; those figures stay on the Mac and
-the phone.
+Claude Code transcript on the Mac (`~/.claude/projects`) and Codex's session
+files (`~/.codex/sessions`), from the terminal, the desktop app and Vibe
+Machine alike, plus the turns this daemon runs through Antigravity; those
+figures stay on the Mac and the phone.
 
 ## Settings
 
@@ -130,7 +137,9 @@ each. The ones people change:
 | `IDLE_MINUTES` | An idle session's process stops after this long; the next prompt resumes it. |
 | `LAN`, `LAN_PORT` | The Wi-Fi listener. `setup` turns it on when Tailscale isn't serving, or serves a tailnet with no iPhone on it. |
 | `CLAUDE_BIN` | Where `claude` is, if the daemon can't find it. |
-| `ANTHROPIC_API_KEY` | Bill sessions to an API key instead of your sign-in. |
+| `CODEX_ACP_BIN` | Path to a pre-installed `codex-acp` adapter; otherwise Codex runs via `npx -y @agentclientprotocol/codex-acp@2.13.0`. |
+| `AGY_BIN` | Where `agy` (Google's Antigravity CLI) is, if not in `~/.local/bin` or on PATH. |
+| `ANTHROPIC_API_KEY` | Bill Claude Code sessions to an API key instead of your sign-in. |
 
 ## Screenshots of your iOS app
 
@@ -156,24 +165,40 @@ arguments, and shows before and after in the app's right pane:
 
 `web` shows a live page in the pane instead, or as well.
 
+### The simulator, live
+
+Switch the preview pane to **Live** and the daemon streams the booted iOS
+simulator's screen to your phone and forwards taps, drags, Home, rotation and
+fold/unfold back to it. The first time it runs (or when you run
+`vibemachine doctor`), the daemon compiles two small Objective-C helpers from
+`native/` (`vm-live.m` and `vm-touch.m`) using Xcode's command line tools.
+Because they use Xcode's private simulator interfaces, a future Xcode update
+can break them; if they can't build or stop answering, Live says so and the
+before-and-after screenshots carry on.
+
 ## Security notes
 
-The daemon runs Claude Code as you, in your repos, with the permission mode
-you choose; the phone can switch a session's mode, including to one that
-asks for nothing. Anything else running as your user on the Mac could reach
+The daemon runs whichever coding agent you choose (Claude Code, Codex or
+Antigravity) as you, in your repos, with the permission mode you choose; the
+phone can switch a session's mode, including to **No ask** (`bypassPermissions`),
+which for Codex and Antigravity means the daemon automatically approves every
+tool permission request the agent sends. If you use Codex without
+`CODEX_ACP_BIN`, the daemon starts the pinned `@agentclientprotocol/codex-acp`
+adapter via `npx -y`. Anything else running as your user on the Mac could reach
 the daemon on loopback and use the `vibemachine` command's own key, the same
 way it could run `claude` itself. Pair only phones you own, and forget a
 phone you no longer have (Settings in the app, or `vibemachine devices` and
 `vibemachine forget <id>`).
 
-Only start sessions in repos you trust. In a terminal, Claude Code asks
-whether you trust a folder the first time you open it there. Started from
-the phone it runs without a terminal and that question is skipped (its own
-help says of this mode: "Only use this in directories you trust"). So a
-repo's own Claude Code settings take effect with nobody asked: the hooks in
-its `.claude/settings.json` run, and the MCP servers in its `.mcp.json` are
-started, as soon as a session begins there, before any prompt reaches the
-phone. Its allow rules are the exception: Claude Code ignores them until
+Only start sessions in repos you trust (and only select trusted repos on the
+New session sheet, which asks Claude Code in that folder for its slash commands).
+In a terminal, Claude Code asks whether you trust a folder the first time you
+open it there. Started from the phone it runs without a terminal and that
+question is skipped (its own help says of this mode: "Only use this in
+directories you trust"). So a repo's own Claude Code settings take effect with
+nobody asked: the hooks in its `.claude/settings.json` run, and the MCP servers
+in its `.mcp.json` are started, as soon as a session or catalog lookup begins
+there, before any prompt reaches the phone. Its allow rules are the exception: Claude Code ignores them until
 you have opened that folder with `claude` in a terminal and accepted the
 trust question once, and from then on a command they cover runs without
 asking the phone. (Checked with Claude Code 2.1.321.) Read those two files

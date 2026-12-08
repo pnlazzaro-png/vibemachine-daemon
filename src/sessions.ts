@@ -6,9 +6,13 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ClaudeSession, RefusedError, type Line, type PermissionDecision, type PermissionRequest } from "./claude.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { ACP_AGENTS, acpAgent, antigravityBin, CodexSession, noteOffer, type AcpAgent } from "./codex.js";
+import { antigravityLimits, applyTurnLine, limitsLine, type CodexLimits } from "./codexusage.js";
 import { promptContent, publicAttachment, rewriteEcho, saveAttachments, type AttachmentInput, type FramesById, type PublicAttachment } from "./attachments.js";
 import { frameSheets, isVideo } from "./video.js";
-import { config } from "./config.js";
+import { config, toolPath } from "./config.js";
 import type { EventRow, SessionRow, SessionStatus, Store } from "./db.js";
 import { commitsSince, gitHead, type PipelineLine } from "./pipeline.js";
 import type { ActivityEvent, Notification } from "./notifier.js";
@@ -39,7 +43,8 @@ const STDERR_KEPT = 5;
 const STDERR_CHARS = 600;
 
 interface Live {
-  proc: ClaudeSession;
+  /** The agent's child: Claude Code, or Codex saying what it does in the same lines (codex.ts). */
+  proc: ClaudeSession | CodexSession;
   /** The child's newest stderr lines: why it died, if it does. */
   stderrTail: string[];
   turnStartHead: string | null;
@@ -100,7 +105,16 @@ export interface NewSessionInput {
   effort?: string;
   permissionMode?: string;
   attachments?: AttachmentInput[];
+  /** Who runs it: Claude Code unless it says another (`codex`, `antigravity`). */
+  agent?: Agent;
 }
+
+/** The agents a session can be run by. */
+export const AGENTS = ["claude", "codex", "antigravity"] as const;
+export type Agent = (typeof AGENTS)[number];
+/** An agent by the name its sessions are told about under. */
+export const agentName = (agent: string | null | undefined): string => acpAgent(agent)?.name ?? "Claude Code";
+const run = promisify(execFile);
 
 /** What the phone may change on a session after it started. */
 /** Permission modes the CLI takes (`--permission-mode`, `set_permission_mode`). */
@@ -126,6 +140,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private readonly live = new Map<string, Live>();
   /** The account's newest five-hour reading, from any session: read once from the store, then kept as lines arrive. */
   private meter: ReturnType<typeof sessionMeter> | undefined;
+  /** Another agent's plan (Codex's, Antigravity's), each kept apart: the same reading for a session of its own. */
+  private readonly otherMeters = new Map<string, ReturnType<typeof sessionMeter>>();
+  /** What each last said of its limits, so a repeat isn't stored again. */
+  private readonly otherLimits = new Map<string, string>();
 
   constructor(
     private readonly store: Store,
@@ -194,7 +212,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       id,
       title,
       cwd,
-      model: input.model ?? (config.defaultModel || null),
+      // DEFAULT_MODEL is one of Claude's: another agent is left to its own.
+      model: input.model ?? (acpAgent(input.agent) ? null : config.defaultModel || null),
+      agent: acpAgent(input.agent)?.id ?? null,
       effort: input.effort ?? null,
       permission_mode: input.permissionMode ?? config.defaultPermissionMode,
       status: "starting",
@@ -261,7 +281,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   /** A new turn: its Live Activity, started by push, then moved along as its lines arrive. */
   private startActivity(id: string, live: Live, row: SessionRow, turn: number, prompt: string): void {
     live.activity?.pacer.stop();
-    const tracker = new TurnTracker(Math.floor(Date.now() / 1000), this.latestMeter());
+    const tracker = new TurnTracker(Math.floor(Date.now() / 1000), this.latestMeter(row.agent));
     const pacer = new TurnActivityPacer(
       () => tracker.state,
       (state, important) => this.emit("activity", { sessionId: id, event: "update", state: { ...state }, urgent: important }),
@@ -284,18 +304,59 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     });
   }
 
-  /** The newest five-hour reading the daemon has seen in any session. */
-  latestMeter(): ReturnType<typeof sessionMeter> {
-    if (this.meter === undefined) {
-      const row = this.store.lastEventOfTypeAnywhere("rate_limit_event");
-      let line: Record<string, unknown> | null = null;
-      try {
-        line = row ? (JSON.parse(row.json) as Record<string, unknown>) : null;
-      } catch {
-        line = null;
-      }
-      this.meter = line ? sessionMeter(line) : null;
+  /** Codex's own session file said where its plan's limits stand (the ledger, as it follows the file). */
+  codexLimits(l: CodexLimits): void {
+    const row = this.store.db.prepare(`SELECT id FROM sessions WHERE agent_thread = ?`).get(l.thread) as { id: string } | undefined;
+    this.agentLimits("codex", l, row?.id);
+  }
+
+  /**
+   * Another agent's plan limits, however they were learned: in the session's stream when it is one
+   * of the daemon's (its gauge, its Live Activity); with none, the reading still moves the gauge of
+   * the phone's sessions of that agent. Said once: a turn's many calls each repeat the reading.
+   */
+  private agentLimits(agent: AcpAgent["id"], l: CodexLimits, sessionId?: string): void {
+    const line = limitsLine(l, agent);
+    const meter = sessionMeter(line);
+    const had = this.otherLimits.get(agent);
+    const said = JSON.stringify([l.fiveHour, l.sevenDay]);
+    if (had === said) return;
+    this.otherLimits.set(agent, said);
+    if (sessionId) this.append(sessionId, { ...line, session_id: sessionId, uuid: randomUUID() });
+    else if (meter) {
+      this.otherMeters.set(agent, meter);
+      this.emit("meter", meter);
     }
+  }
+
+  /** An Antigravity turn ended: ask it where its plan's limits stand (its own command; nothing says over the protocol). */
+  private async antigravityLimits(sessionId: string): Promise<void> {
+    const bin = antigravityBin();
+    if (!bin) return;
+    try {
+      const { stdout } = await run(bin, ["usage", "--json"], { timeout: 20_000, env: { ...process.env, PATH: toolPath } });
+      const limits = antigravityLimits(JSON.parse(stdout), new Date().toISOString());
+      if (limits) this.agentLimits("antigravity", limits, sessionId);
+    } catch {
+      // An older Antigravity has no such command, or it couldn't be reached: no reading this turn.
+    }
+  }
+
+  /** The newest five-hour reading the daemon has seen in any session: Claude's plan, or another agent's own for `agent`. */
+  latestMeter(agent?: string | null): ReturnType<typeof sessionMeter> {
+    const read = (row: EventRow | undefined) => {
+      try {
+        return row ? sessionMeter(JSON.parse(row.json) as Record<string, unknown>) : null;
+      } catch {
+        return null;
+      }
+    };
+    const other = acpAgent(agent);
+    if (other) {
+      if (!this.otherMeters.has(other.id)) this.otherMeters.set(other.id, read(this.store.lastLimitsOf(other.id)));
+      return this.otherMeters.get(other.id) ?? null;
+    }
+    if (this.meter === undefined) this.meter = read(this.store.lastLimitsOf("claude"));
     return this.meter;
   }
 
@@ -303,7 +364,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private feedActivity(id: string, line: Record<string, unknown>): void {
     const meter = sessionMeter(line);
     if (meter) {
-      this.meter = meter;
+      if (meter.agent) this.otherMeters.set(meter.agent, meter);
+      else this.meter = meter;
       this.emit("meter", meter);
     }
     const activity = this.live.get(id)?.activity;
@@ -539,14 +601,28 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   private async spawn(row: SessionRow, resume: boolean): Promise<Live> {
-    const proc = new ClaudeSession({
-      id: row.id,
-      cwd: row.cwd,
-      resume,
-      ...(row.model ? { model: row.model } : {}),
-      ...(row.effort ? { effort: row.effort } : {}),
-      permissionMode: row.permission_mode,
-    });
+    const other = acpAgent(row.agent);
+    const proc = other
+      ? new CodexSession({
+          agent: other,
+          id: row.id,
+          cwd: row.cwd,
+          ...(row.model ? { model: row.model } : {}),
+          ...(row.effort ? { effort: row.effort } : {}),
+          permissionMode: row.permission_mode,
+          // Its own id for the conversation, kept from the first child, is how a later one picks it up.
+          ...(resume && row.agent_thread ? { thread: row.agent_thread } : {}),
+          onThread: (thread) => void this.store.updateSession(row.id, { agent_thread: thread }),
+          onOffer: (said) => noteOffer(said, other.id),
+        })
+      : new ClaudeSession({
+          id: row.id,
+          cwd: row.cwd,
+          resume,
+          ...(row.model ? { model: row.model } : {}),
+          ...(row.effort ? { effort: row.effort } : {}),
+          permissionMode: row.permission_mode,
+        });
     const live: Live = {
       proc,
       turnStartHead: null,
@@ -623,7 +699,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           this.emit("notify", {
             sessionId: row.id,
             kind: "stopped",
-            title: `${projectName(row.cwd)}: Claude Code stopped`,
+            title: `${projectName(row.cwd)}: ${agentName(row.agent)} stopped`,
             body: why ? redactSecrets(why.split("\n").at(-1) ?? "") : `It exited${code !== null ? ` with status ${code}` : ""} in the middle of a turn.`,
           });
         }
@@ -645,6 +721,15 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         line = rewritten as Line;
         live.echo = null;
       }
+    }
+    // An agent whose own files the ledger doesn't read is counted from the turns the daemon runs.
+    if (live.proc instanceof CodexSession && ACP_AGENTS[live.proc.agentId].ledger === "turns") {
+      try {
+        applyTurnLine(this.store.db, { id, cwd: live.proc.cwd, agent: live.proc.agentId }, line);
+      } catch (err) {
+        console.error(`[${id.slice(0, 8)}] usage not counted:`, err instanceof Error ? err.message : err);
+      }
+      if (line.type === "result" && live.proc.agentId === "antigravity") void this.antigravityLimits(id);
     }
     // A screenshot Claude read is kept by the preview as a file; the table keeps the line without its bytes.
     this.append(id, line.type === "user" ? withoutImageBytes(line) : line);

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { config } from "../src/config.js";
-import { installKind, installPrefix, lanAddresses, nodeCheck, otherInstall, pairingTarget, plistDaemonRoot, prefersWifi, projectsFolder, renderPlist, serverAddress, waitForIdle, wifiCheck, type TailscaleInfo, type WifiProbe } from "../src/setup.js";
+import { codexCheck, installKind, installPrefix, lanAddresses, nodeCheck, otherInstall, pairingTarget, plistDaemonRoot, prefersWifi, projectsFolder, renderPlist, serverAddress, waitForIdle, wifiCheck, type TailscaleInfo, type WifiProbe } from "../src/setup.js";
 
 test("renderPlist: the agent runs the daemon through its launcher, no Node pinned, logging under the data dir", () => {
   const plist = renderPlist("com.vibemachine.daemon", "/Users/x/vibemachine/daemon", "/Users/x/Library/Application Support/VibeMachine/logs", "/Users/x");
@@ -189,4 +189,24 @@ test("wifiCheck: judged on the name and address the phone uses, and plain about 
   assert.equal(squatter.ok, false);
   assert.match(squatter.found, /something else answers/);
   assert.equal(typeof config.lanPort, "number");
+});
+
+test("codexCheck: checks both sign-in and that the ACP adapter runner is available", () => {
+  const notSigned = codexCheck(false, { command: "npx", args: [] }, () => false);
+  assert.equal(notSigned.ok, true);
+  assert.match(notSigned.found, /not signed in/);
+
+  const missingRunner = codexCheck(true, { command: "npx", args: [] }, () => false);
+  assert.equal(missingRunner.ok, false);
+  assert.equal(missingRunner.optional, true);
+  assert.match(missingRunner.found, /npx/);
+  assert.match(missingRunner.fix ?? "", /CODEX_ACP_BIN/);
+
+  const readyNpx = codexCheck(true, { command: "npx", args: [] }, () => true);
+  assert.equal(readyNpx.ok, true);
+  assert.match(readyNpx.found, /via npx/);
+
+  const readyBin = codexCheck(true, { command: "/usr/local/bin/codex-acp", args: [] }, () => true);
+  assert.equal(readyBin.ok, true);
+  assert.match(readyBin.found, /\/usr\/local\/bin\/codex-acp/);
 });

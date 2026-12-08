@@ -92,6 +92,12 @@ export interface StatsReport {
   punch: number[][];
   /** The plan's windows: the session, the week, and each per-model week (`models`, e.g. Fable). */
   windows: { five_hour: Window | null; seven_day: Window | null; models: (Window & { name: string })[]; at: string | null };
+  /**
+   * The same by agent, for a Mac that runs more than one: what each cost in the span, and where its
+   * own plan's windows stand (Claude's are `windows`; Codex's and Antigravity's from their own last
+   * readings). An agent with neither use in the span nor a reading is left out.
+   */
+  agents: { id: string; name: string; cost_usd: number; tokens: number; requests: number; sessions: number; five_hour: Window | null; seven_day: Window | null; at: string | null }[];
   /** The span's commits, builds, uploads and deploys that went through, newest first. */
   shipped: ShippedItem[];
   /** Every project's commits ever (the span doesn't narrow it), most first: see `repoCommits`. */
@@ -273,7 +279,7 @@ export function statsReport(store: Store, q: StatsQuery, clockMs = Date.now(), p
     punch[d.getDay()]![d.getHours()]!++;
   }
 
-  const latest = db.prepare(`SELECT json, ts FROM events WHERE type = 'rate_limit_event' ORDER BY seq DESC LIMIT 1`).get() as { json: string; ts: string } | undefined;
+  const latest = db.prepare(`SELECT json, ts FROM events WHERE type = 'rate_limit_event' AND json NOT LIKE '%"agent":"codex"%' AND json NOT LIKE '%"agent":"antigravity"%' ORDER BY seq DESC LIMIT 1`).get() as { json: string; ts: string } | undefined;
   // A window whose reset has passed is empty until the next prompt opens a new one.
   const settled = (w: Window | null): Window | null => {
     if (!w) return null;
@@ -297,6 +303,35 @@ export function statsReport(store: Store, q: StatsQuery, clockMs = Date.now(), p
     }
   }
 
+  const used = db
+    .prepare(
+      `SELECT coalesce(agent, 'claude') AS agent, coalesce(sum(cost_usd), 0) AS cost_usd, sum(input + output + cache_read + cache_write_5m + cache_write_1h) AS tokens,
+              count(*) AS requests, count(DISTINCT session_id) AS sessions
+       FROM usage u WHERE ${where("u")} GROUP BY 1`,
+    )
+    .all(...args(since, until)) as { agent: string; cost_usd: number; tokens: number; requests: number; sessions: number }[];
+  const agents: StatsReport["agents"] = (["claude", "codex", "antigravity"] as const).flatMap((id) => {
+    const row = used.find((u) => u.agent === id);
+    let five: Window | null = null, seven: Window | null = null, at: string | null = null;
+    if (id === "claude") {
+      five = windows.five_hour; seven = windows.seven_day; at = windows.at;
+    } else {
+      const last = store.lastLimitsOf(id);
+      try {
+        const info = last ? (JSON.parse(last.json) as { rate_limit_info?: { unifiedWindows?: Record<string, { utilization?: number; resetsAt?: number }> } }).rate_limit_info?.unifiedWindows : undefined;
+        const w = (k: string) => {
+          const v = info?.[k];
+          return v && typeof v.utilization === "number" ? settled({ utilization: v.utilization, resets_at: typeof v.resetsAt === "number" ? new Date(v.resetsAt * 1000).toISOString() : null }) : null;
+        };
+        five = w("five_hour"); seven = w("seven_day"); at = last?.ts ?? null;
+      } catch {
+        /* an odd line; no windows */
+      }
+    }
+    if (!row && !five && !seven) return [];
+    return [{ id, name: id === "claude" ? "Claude Code" : id === "codex" ? "Codex" : "Antigravity", cost_usd: row?.cost_usd ?? 0, tokens: row?.tokens ?? 0, requests: row?.requests ?? 0, sessions: row?.sessions ?? 0, five_hour: five, seven_day: seven, at }];
+  });
+
   return {
     range: { since, until, bucket: q.bucket, cwd: q.cwd },
     totals: now,
@@ -310,6 +345,7 @@ export function statsReport(store: Store, q: StatsQuery, clockMs = Date.now(), p
     scores: scores(store, q, since, until, [...series.values()]),
     punch,
     windows,
+    agents,
     shipped: shipped(store, since, until, q.cwd),
     repos: repoCommits(store, q.cwd),
   };

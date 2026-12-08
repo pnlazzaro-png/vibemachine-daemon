@@ -21,6 +21,10 @@ export interface SessionRow {
   turns: number;
   /** When it was swiped out of the phone's list; null while it is in it. A new prompt brings it back. */
   archived_at: string | null;
+  /** Which agent runs it: null is Claude Code (every session before 2026-12-05), else `codex` or `antigravity`. */
+  agent: string | null;
+  /** The agent's own id for the conversation, where it isn't ours (Codex's thread), to load it again. */
+  agent_thread: string | null;
   last_seq: number;
   created_at: string;
   updated_at: string;
@@ -89,9 +93,10 @@ export interface ActivityTokenRow {
  * existing tables; on the first open after a bump the database is copied to `<file>.before-v<N>`
  * first (`VACUUM INTO`, so the copy is compact), keeping only the newest copy. A database from
  * before versioning (user_version 0) has version 1's schema and is just marked. Version 2 (2026-10-31):
- * sessions.archived_at.
+ * sessions.archived_at. Version 3 (2026-12-08): sessions.agent, sessions.agent_thread, codex_files,
+ * usage.agent.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export class Store {
   readonly db: DatabaseSync;
@@ -230,6 +235,17 @@ export class Store {
         first_ts TEXT NOT NULL,
         last_ts TEXT NOT NULL
       );
+      -- What a Codex session file has said so far (codexusage.ts): its lines don't name their
+      -- conversation or model, so a scan picking up mid-file carries on from this.
+      CREATE TABLE IF NOT EXISTS codex_files (
+        path TEXT PRIMARY KEY,
+        thread TEXT,
+        session_id TEXT,
+        cwd TEXT,
+        source TEXT NOT NULL,
+        model TEXT,
+        titled INTEGER NOT NULL DEFAULT 0
+      );
       CREATE TABLE IF NOT EXISTS usage_files (
         path TEXT PRIMARY KEY,
         offset INTEGER NOT NULL,
@@ -239,10 +255,16 @@ export class Store {
     `);
     // Columns added after the first release.
     this.addColumns("devices", ["push_token", "push_environment", "push_error", "activity_start_token", "push_kinds"]);
-    this.addColumns("sessions", ["effort", "archived_at"]);
+    this.addColumns("sessions", ["effort", "archived_at", "agent", "agent_thread"]);
     // When a tool finished (the ship times need it): the ledger reads every transcript again to
     // fill it in for the rows it already has (inserts are ignored, the updates land).
     if (this.addColumns("activity", ["done_ts"]).length > 0) this.db.exec(`DELETE FROM usage_files`);
+    // Whose call it was, for the Stats page's figures by agent: null is Claude Code's. The rows from
+    // before the column are told by what they are: Codex's by its models, Antigravity's by its sessions.
+    if (this.addColumns("usage", ["agent"]).length > 0) {
+      this.db.exec(`UPDATE usage SET agent = 'antigravity' WHERE session_id IN (SELECT id FROM sessions WHERE agent = 'antigravity')`);
+      this.db.exec(`UPDATE usage SET agent = 'codex' WHERE agent IS NULL AND (model LIKE 'gpt-%' OR session_id IN (SELECT id FROM sessions WHERE agent = 'codex') OR session_id IN (SELECT session_id FROM codex_files))`);
+    }
     if (found < schemaVersion) this.db.exec(`PRAGMA user_version = ${Math.floor(schemaVersion)}`);
   }
 
@@ -271,13 +293,13 @@ export class Store {
 
   // Sessions
 
-  insertSession(s: Omit<SessionRow, "cost_usd" | "turns" | "last_seq" | "summary" | "updated_at" | "effort" | "archived_at"> & { effort?: string | null }): SessionRow {
+  insertSession(s: Omit<SessionRow, "cost_usd" | "turns" | "last_seq" | "summary" | "updated_at" | "effort" | "archived_at" | "agent" | "agent_thread"> & { effort?: string | null; agent?: string | null }): SessionRow {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, cwd, model, effort, permission_mode, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, title, cwd, model, effort, permission_mode, status, created_at, updated_at, agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(s.id, s.title, s.cwd, s.model, s.effort ?? null, s.permission_mode, s.status, s.created_at, s.created_at);
+      .run(s.id, s.title, s.cwd, s.model, s.effort ?? null, s.permission_mode, s.status, s.created_at, s.created_at, s.agent ?? null);
     return this.getSession(s.id)!;
   }
 
@@ -294,7 +316,7 @@ export class Store {
     return this.db.prepare(`SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?`).all(limit) as unknown as SessionRow[];
   }
 
-  updateSession(id: string, patch: Partial<Pick<SessionRow, "status" | "summary" | "cost_usd" | "turns" | "title" | "last_seq" | "model" | "effort" | "permission_mode">>): SessionRow | undefined {
+  updateSession(id: string, patch: Partial<Pick<SessionRow, "status" | "summary" | "cost_usd" | "turns" | "title" | "last_seq" | "model" | "effort" | "permission_mode" | "agent_thread">>): SessionRow | undefined {
     const keys = Object.keys(patch) as (keyof typeof patch)[];
     if (keys.length === 0) return this.getSession(id);
     const sets = keys.map((k) => `${k} = ?`).join(", ");
@@ -345,6 +367,12 @@ export class Store {
   }
 
   /** The latest line of a type in any session: the account's newest rate-limit reading, say. */
+  /** The newest `rate_limit_event` of one plan: another agent's lines say whose (`"agent":"codex"`, codexusage.ts), Claude Code's say nothing. */
+  lastLimitsOf(agent: "claude" | "codex" | "antigravity"): EventRow | undefined {
+    const where = agent === "claude" ? `json NOT LIKE '%"agent":"codex"%' AND json NOT LIKE '%"agent":"antigravity"%'` : `json LIKE '%"agent":"${agent}"%'`;
+    return this.db.prepare(`SELECT * FROM events WHERE type = 'rate_limit_event' AND ${where} ORDER BY ts DESC LIMIT 1`).get() as EventRow | undefined;
+  }
+
   lastEventOfTypeAnywhere(type: string): EventRow | undefined {
     return this.db.prepare(`SELECT * FROM events WHERE type = ? ORDER BY ts DESC LIMIT 1`).get(type) as EventRow | undefined;
   }

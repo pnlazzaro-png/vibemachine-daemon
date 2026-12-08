@@ -11,6 +11,8 @@ const store = new Store();
 const sessions = new SessionManager(store);
 const ledger = new UsageLedger(store);
 const server = startServer(store, sessions, ledger);
+// Codex's plan limits are in its session files, which the ledger follows: the sessions' gauges hear them from there.
+ledger.on("codexLimits", (limits) => sessions.codexLimits(limits));
 ledger.start();
 // Screenshots are kept a week (each screen's newest always, as the next turn's before), and any
 // full-resolution originals left from before the phone got small JPEGs a few days; checked at start and hourly.

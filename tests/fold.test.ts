@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { groupByPose, parseDisplays, poseOf } from "../src/fold.js";
+import { asleep, groupByPose, isMove, moved, parseDisplays, poseOf, showingOf } from "../src/fold.js";
 import { parseProjectConfig } from "../src/project.js";
 
 test("fold: screens grouped by pose, unposed first, then the views' order; each view a hinge angle and a turn", () => {
@@ -23,18 +23,49 @@ test("fold: screens grouped by pose, unposed first, then the views' order; each 
 test("fold: devicectl's displays, integrated ones only, active from the flag or else the backlight", () => {
   const result = {
     displays: [
-      { name: "LCD", type: { integrated: {} }, active: true, backlightState: "activeOn", nativeSize: [1398, 2034] },
+      { name: "LCD", uniqueId: "8DF8", type: { integrated: {} }, active: true, backlightState: "activeOn", nativeSize: [1398, 2034] },
       { name: "LCD-1", type: { integrated: {} }, active: false, backlightState: "off", nativeSize: [2007, 2853] },
       { name: "AirPlay", type: { external: {} }, active: false, nativeSize: [1920, 1080] },
       { name: "Old", type: { integrated: {} }, backlightState: "activeOn", nativeSize: [10, 10] },
     ],
   };
   assert.deepEqual(parseDisplays(result), [
-    { name: "LCD", active: true, backlight: "activeOn", area: 1398 * 2034 },
-    { name: "LCD-1", active: false, backlight: "off", area: 2007 * 2853 },
-    { name: "Old", active: true, backlight: "activeOn", area: 100 },
+    { name: "LCD", id: "8DF8", active: true, backlight: "activeOn", area: 1398 * 2034 },
+    { name: "LCD-1", id: "", active: false, backlight: "off", area: 2007 * 2853 },
+    { name: "Old", id: "", active: true, backlight: "activeOn", area: 100 },
   ]);
   assert.deepEqual(parseDisplays(undefined), []);
+});
+
+test("fold: the screen that is showing is the lit one, an awake one before a dimmed one", () => {
+  const d = (name: string, active: boolean, backlight: string, area: number) => ({ name, id: name, active, backlight, area });
+  // As the Duo's simulator reported them: open, shut and awake, shut and asleep, and mid-fold.
+  assert.equal(showingOf([d("LCD", false, "off", 1), d("LCD-1", true, "activeOn", 2)])?.name, "LCD-1");
+  assert.equal(showingOf([d("LCD", true, "activeOn", 1), d("LCD-1", false, "off", 2)])?.name, "LCD");
+  assert.equal(showingOf([d("LCD", true, "inactiveOn", 1), d("LCD-1", false, "activeOn", 2)])?.name, "LCD");
+  assert.equal(showingOf([d("LCD", true, "inactiveOn", 1), d("LCD-1", true, "activeOn", 2)])?.name, "LCD-1");
+  assert.equal(showingOf([d("LCD", false, "off", 1), d("LCD-1", false, "off", 2)]), null);
+  assert.equal(showingOf([]), null);
+  assert.ok(asleep(d("LCD", true, "inactiveOn", 1)) && !asleep(d("LCD", true, "activeOn", 1)));
+});
+
+test("fold: a hand's moves: the hinge a stop at a time, a quarter turn either way", () => {
+  const open = { angle: 180, orientation: "portrait" as const };
+  assert.deepEqual(moved(open, "fold"), { angle: 90, orientation: "portrait" });
+  assert.deepEqual(moved({ ...open, angle: 90 }, "fold"), { angle: 0, orientation: "portrait" });
+  assert.equal(moved({ ...open, angle: 0 }, "fold"), null);
+  assert.deepEqual(moved({ ...open, angle: 0 }, "unfold"), { angle: 90, orientation: "portrait" });
+  assert.equal(moved(open, "unfold"), null);
+  // A hinge left between stops goes on from the nearest.
+  assert.deepEqual(moved({ ...open, angle: 100 }, "unfold"), { angle: 180, orientation: "portrait" });
+  assert.deepEqual(moved(open, "left"), { angle: 180, orientation: "landscape-left" });
+  assert.deepEqual(moved(open, "right"), { angle: 180, orientation: "landscape-right" });
+  assert.deepEqual(moved({ angle: 0, orientation: "landscape-left" }, "left"), { angle: 0, orientation: "pud" });
+  assert.deepEqual(moved({ angle: 0, orientation: "landscape-left" }, "right"), { angle: 0, orientation: "portrait" });
+  // No hinge (a plain iPhone): it turns, and doesn't fold.
+  assert.deepEqual(moved({ angle: null, orientation: "portrait" }, "right"), { angle: null, orientation: "landscape-right" });
+  assert.equal(moved({ angle: null, orientation: "portrait" }, "fold"), null);
+  assert.ok(isMove("unfold") && !isMove("spin") && !isMove(3));
 });
 
 test("project: a screen's view, and the display it implies", () => {
