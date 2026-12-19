@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import { config } from "../src/config.js";
+import "./fixtures/push-key.js";
 import { relaySend, type Transport } from "../src/push.js";
 import { callerKey, createRelay, networkKey, parseRelayRequest, PAYLOAD_MAX, RateLimit, Remembered } from "../src/pushrelay.js";
 
@@ -30,7 +31,7 @@ test("RateLimit: so many a window, then room again", () => {
   assert.equal(r.allow("a", 1001), true);
 });
 
-test("relay end to end: it signs for this app's topic, passes Apple's answer back, and limits a token", { skip: !config.apns.keyId && "no APNS_KEY_ID in .env" }, async () => {
+test("relay end to end: it signs for this app's topic, passes Apple's answer back, and limits a token", async () => {
   const sent: Parameters<Transport>[0][] = [];
   const apple: Transport = async (req) => {
     sent.push(req);
@@ -66,7 +67,7 @@ test("relaySend: a relay that isn't there is a failed push, not a throw", async 
   assert.match(r.reason ?? "", /^relay/);
 });
 
-test("relay: the caller's address comes from the socket, or the proxy's own header, never X-Forwarded-For", { skip: !config.apns.keyId && "no APNS_KEY_ID in .env" }, async (t) => {
+test("relay: the caller's address comes from the socket, or the proxy's own header, never X-Forwarded-For", async (t) => {
   const { createRelay } = await import("../src/pushrelay.js");
   const sent: string[] = [];
   const server = createRelay({ perCaller: 2, transport: async (r) => (sent.push(r.token), { status: 200 }) });
@@ -123,6 +124,42 @@ test("networkKey: an IPv6 caller's /48, an IPv4 caller itself", () => {
   assert.equal(networkKey("203.0.113.7"), "203.0.113.7");
 });
 
+test("relay caches use different, temporary keyed digests for tokens and network identifiers", () => {
+  const limits = new RateLimit(1, 60_000);
+  const second = new RateLimit(1, 60_000);
+  const cache = new Remembered<true>(60_000);
+  const identifiers = [TOKEN, "203.0.113.7", "2001:db8::/48", "production:" + TOKEN];
+  for (const value of identifiers) {
+    assert.equal(limits.allow(value, 1), true);
+    assert.equal(limits.allow(value, 2), false);
+    assert.equal(second.allow(value, 1), true);
+    cache.set(value, true, 1);
+    assert.equal(cache.get(value, 2), true);
+  }
+  // Check the actual keys retained after the request, including across restarts.
+  const keys = [...limits["hits"].keys(), ...second["hits"].keys(), ...cache["items"].keys()];
+  assert.equal(new Set(keys).size, identifiers.length * 3);
+  for (const key of keys) {
+    assert.match(key, /^[a-zA-Z0-9_-]{43}$/);
+    for (const value of identifiers) assert.ok(!key.includes(value));
+  }
+});
+
+test("relay drops expired keys without another request and retains recently refreshed ones", () => {
+  const limits = new RateLimit(4, 1000);
+  const cache = new Remembered<true>(1000);
+  for (const [key, at] of [["idle", 20], ["current", 20], ["current", 500]] as const) {
+    limits.allow(key, at);
+    cache.set(key, true, at);
+  }
+  for (const store of [limits, cache]) {
+    store.sweep(1020);
+    assert.equal(store.size, 1);
+    store.sweep(1500);
+    assert.equal(store.size, 0);
+  }
+});
+
 test("Remembered: kept for a while, the oldest dropped past its size", () => {
   const r = new Remembered<number>(1000, 2);
   r.set("a", 1, 0);
@@ -133,7 +170,7 @@ test("Remembered: kept for a while, the oldest dropped past its size", () => {
   assert.equal(r.get("c", 1020), undefined, "past its keep");
 });
 
-test("relay: made-up tokens can't use up a real phone's pushes, and a refused token isn't sent again", { skip: !config.apns.keyId && "no APNS_KEY_ID in .env" }, async () => {
+test("relay: made-up tokens can't use up a real phone's pushes, and a refused token isn't sent again", async () => {
   const sent: string[] = [];
   const apple: Transport = async (req) => (sent.push(req.token), req.token === TOKEN ? { status: 200 } : { status: 400, reason: "BadDeviceToken" });
   const server = createRelay({ transport: apple, overall: 2, perCaller: 100 });

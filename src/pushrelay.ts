@@ -1,7 +1,8 @@
 // The push relay: lets a daemon without an APNs key (anyone's but the developer's)
 // reach its phone. It holds the team's .p8 key, takes a ready payload and
 // a device token from a daemon, adds the provider token and the app's topic
-// itself, and forwards to Apple over HTTP/2. It keeps nothing.
+// itself, and forwards to Apple over HTTP/2. In-memory limits and delivery
+// status use keyed digests. Payloads and raw tokens never go in the caches.
 //
 //   POST /v1/push   {environment, type: "alert"|"liveactivity", priority: 5|10, token, payload}
 //                   → {ok, status, reason?}  (Apple's answer, passed back)
@@ -23,6 +24,7 @@
 // (RELAY_CLIENT_HEADER, e.g. fly-client-ip on Fly.io), never from
 // X-Forwarded-For, which any caller can write.
 import http from "node:http";
+import { createHmac, randomBytes } from "node:crypto";
 import { config } from "./config.js";
 import { apnsConfigured, environmentFrom, http2Transport, relayHeaders, HOSTS, type PushEnvironment, type Transport } from "./push.js";
 
@@ -55,12 +57,20 @@ export function parseRelayRequest(body: unknown): RelayRequest | { error: string
   return { environment: environmentFrom(b.environment), type: b.type, priority, token: b.token.toLowerCase(), payload };
 }
 
+// A fresh key per cache prevents comparing identifiers across cache types or
+// restarts. In particular, an unkeyed hash would leave IPv4 keys enumerable.
+function privateIndex(): (value: string) => string {
+  const secret = randomBytes(32);
+  return (value) => createHmac("sha256", secret).update(value).digest("base64url");
+}
+
 /**
  * A sliding count per key: at most `limit` in any `windowMs`. Keys gone quiet are dropped once a
  * window, and the map never holds more than `maxKeys`: past that a key not seen before is refused
  * (a flood of new addresses can't grow it, and the callers already known carry on).
  */
 export class RateLimit {
+  private readonly digest = privateIndex();
   private hits = new Map<string, number[]>();
   private swept = 0;
   constructor(private readonly limit: number, private readonly windowMs: number, private readonly maxKeys = 50_000) {}
@@ -69,11 +79,16 @@ export class RateLimit {
     return this.hits.size;
   }
 
-  allow(key: string, now = Date.now()): boolean {
+  sweep(now = Date.now()): void {
+    this.swept = now;
+    for (const [k, v] of this.hits) if (v.every((t) => now - t >= this.windowMs)) this.hits.delete(k);
+  }
+
+  allow(identity: string, now = Date.now()): boolean {
     if (now - this.swept >= this.windowMs) {
-      this.swept = now;
-      for (const [k, v] of this.hits) if (v.every((t) => now - t >= this.windowMs)) this.hits.delete(k);
+      this.sweep(now);
     }
+    const key = this.digest(identity);
     const known = this.hits.get(key);
     if (!known && this.hits.size >= this.maxKeys) return false;
     const recent = (known ?? []).filter((t) => now - t < this.windowMs);
@@ -114,10 +129,12 @@ export function networkKey(address: string): string {
 
 /** A bounded memory of keys for a while, with a value each; the oldest go first past `max`. */
 export class Remembered<V> {
+  private readonly digest = privateIndex();
   private items = new Map<string, { value: V; at: number }>();
   constructor(private readonly keepMs: number, private readonly max = 100_000) {}
 
-  get(key: string, now = Date.now()): V | undefined {
+  get(identity: string, now = Date.now()): V | undefined {
+    const key = this.digest(identity);
     const item = this.items.get(key);
     if (!item) return undefined;
     if (now - item.at >= this.keepMs) {
@@ -127,10 +144,17 @@ export class Remembered<V> {
     return item.value;
   }
 
-  set(key: string, value: V, now = Date.now()): void {
+  set(identity: string, value: V, now = Date.now()): void {
+    const key = this.digest(identity);
     this.items.delete(key);
     this.items.set(key, { value, at: now });
     while (this.items.size > this.max) this.items.delete(this.items.keys().next().value!);
+  }
+
+  sweep(now = Date.now()): void {
+    for (const [key, item] of this.items) {
+      if (now - item.at >= this.keepMs) this.items.delete(key);
+    }
   }
 
   get size(): number {
@@ -168,7 +192,7 @@ export function createRelay(opts: RelayOptions = {}): http.Server {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
   };
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://relay");
     if (req.method === "GET" && url.pathname.endsWith("/health")) return reply(res, 200, { ok: true, apns: apnsConfigured() });
     if (req.method !== "POST" || !url.pathname.endsWith("/v1/push")) return reply(res, 404, { error: "not found" });
@@ -206,12 +230,24 @@ export function createRelay(opts: RelayOptions = {}): http.Server {
       }
       const sent = await transport({ host: HOSTS[r.environment], token: r.token, headers, payload: r.payload }).catch((err: unknown) => ({ status: 0, reason: err instanceof Error ? err.message : String(err) }));
       if (sent.status === 200) proven.set(known, true);
-      else if (sent.status === 410 || (sent.status === 400 && /BadDeviceToken|DeviceTokenNotForTopic/.test(sent.reason ?? ""))) {
-        refused.set(known, { status: sent.status, ...(sent.reason ? { reason: sent.reason } : {}) });
+      else if (sent.status === 410 || (sent.status === 400 && /^(BadDeviceToken|DeviceTokenNotForTopic)$/.test(sent.reason ?? ""))) {
+        // Only APNs status codes and the fixed reason names belong in this cache.
+        const reason = sent.status === 410 ? "Unregistered" : sent.reason;
+        refused.set(known, { status: sent.status, ...(reason ? { reason } : {}) });
       }
       reply(res, 200, { ok: sent.status === 200, status: sent.status, ...(sent.reason ? { reason: sent.reason } : {}) });
     });
   });
+  // Expire quiet callers and devices even if this process never sees them again.
+  server.on("listening", () => {
+    const cleanup = setInterval(() => {
+      const now = Date.now();
+      for (const cache of [callers, networks, tokens, overall, proven, refused]) cache.sweep(now);
+    }, 60_000);
+    cleanup.unref();
+    server.once("close", () => clearInterval(cleanup));
+  });
+  return server;
 }
 
 // `npm run relay`

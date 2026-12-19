@@ -32,9 +32,10 @@ export interface TurnActivityState {
   detail: string;
   /** The fastest ship on record, set by the upload that broke it. */
   record?: string;
-  /** The account's five-hour window, 0…1, and when it resets (unix seconds): the session meter. */
+  /** The account's selected window, 0…1, and when it resets (unix seconds): the session meter. */
   session?: number;
   sessionResetsAt?: number;
+  sessionWeekly?: boolean;
   /** While it waits on the user: the permission request the Lock Screen's Allow and Deny answer, and what it asks. */
   requestId?: string;
   ask?: string;
@@ -118,16 +119,30 @@ export function askBody(req: Line): string {
   return what && note && note !== what ? `${head}\n${clip(redactSecrets(note), 120)}` : head;
 }
 
-/** The five-hour window off a rate_limit_event, as the app reads it (StreamReducer's fiveHourUtilization). */
-export function sessionMeter(line: Record<string, unknown>): { utilization: number; resetsAt?: number; agent?: string } | null {
+/** Prefer the five-hour window. Some Codex plans only report a week. */
+export function sessionMeter(line: Record<string, unknown>): { utilization: number; resetsAt?: number; agent?: string; weekly?: boolean } | null {
   if (line.type !== "rate_limit_event") return null;
   const info = line.rate_limit_info as Record<string, unknown> | undefined;
   const window = (info?.unifiedWindows as Record<string, unknown> | undefined)?.five_hour as Record<string, unknown> | undefined;
+  if (line.agent === "codex" && typeof window?.utilization !== "number") {
+    const week = weekMeter(line);
+    return week && { ...week, agent: "codex", weekly: true };
+  }
   const utilization = window?.utilization;
   if (typeof utilization !== "number" || !Number.isFinite(utilization)) return null;
   const resetsAt = typeof window?.resetsAt === "number" ? window.resetsAt : undefined;
   // Another agent's reading is of another plan (ChatGPT's, Google's): it says whose, and is kept apart from Claude's.
   return { utilization: Math.min(Math.max(utilization, 0), 1), ...(resetsAt !== undefined ? { resetsAt } : {}), ...(typeof line.agent === "string" && line.agent !== "claude" ? { agent: line.agent } : {}) };
+}
+
+/** The weekly window off the same event, where the plan reports one (autopilot holds some of it back too). */
+export function weekMeter(line: Record<string, unknown>): { utilization: number; resetsAt?: number } | null {
+  if (line.type !== "rate_limit_event") return null;
+  const info = line.rate_limit_info as Record<string, unknown> | undefined;
+  const window = (info?.unifiedWindows as Record<string, unknown> | undefined)?.seven_day as Record<string, unknown> | undefined;
+  const utilization = window?.utilization;
+  if (typeof utilization !== "number" || !Number.isFinite(utilization)) return null;
+  return { utilization: Math.min(Math.max(utilization, 0), 1), ...(typeof window?.resetsAt === "number" ? { resetsAt: window.resetsAt } : {}) };
 }
 
 /**
@@ -218,10 +233,10 @@ export class TurnTracker {
   private endedAt: number | undefined;
   private detail = "";
   private record: string | undefined;
-  private meter: { utilization: number; resetsAt?: number } | null;
+  private meter: ReturnType<typeof sessionMeter>;
 
-  /** `meter`: the newest five-hour figure known when the turn began, from any session. `now`: the clock, for the meter's reset. */
-  constructor(readonly startedAt: number, meter: { utilization: number; resetsAt?: number } | null = null, private readonly now: () => number = Date.now) {
+  /** `meter`: the newest usage figure known when the turn began, from any session. `now`: the clock, for the meter's reset. */
+  constructor(readonly startedAt: number, meter: ReturnType<typeof sessionMeter> = null, private readonly now: () => number = Date.now) {
     this.meter = meter;
   }
 
@@ -376,7 +391,7 @@ export class TurnTracker {
       lit: STAGES.filter((s) => this.touched.has(s)),
       detail: this.detail,
       ...(this.record ? { record: this.record } : {}),
-      ...(this.meter ? { session: windowNow(this.meter, this.now()).utilization, ...(this.meter.resetsAt !== undefined ? { sessionResetsAt: this.meter.resetsAt } : {}) } : {}),
+      ...(this.meter ? { session: windowNow(this.meter, this.now()).utilization, ...(this.meter.weekly ? { sessionWeekly: true } : {}), ...(this.meter.resetsAt !== undefined ? { sessionResetsAt: this.meter.resetsAt } : {}) } : {}),
       ...(asking ?? {}),
     };
   }

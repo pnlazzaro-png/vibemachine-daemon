@@ -1,13 +1,13 @@
 # vibemachine
 
-The daemon for [Vibe Machine](https://getvibemachine.com), an iPhone cockpit
-for the coding agent on your Mac. It runs on your Mac, starts Claude Code,
+The daemon for [Vibe Machine](https://getvibemachine.com), an iPhone control center
+for the coding agents on your Mac. It runs on your Mac, starts Claude Code,
 Codex or Gemini (through Google's Antigravity) sessions when your phone asks, and
 streams each one to the app: the replies, the tool calls, the permission
 prompts you answer from the phone, the commits and builds, before-and-after
 screenshots, and a live view of the iOS simulator that takes your touches.
 
-![Vibe Machine on an iPhone Duo: the stream on the left, where Claude waits for permission to run a build command, and a before-and-after of the app on the right](https://getvibemachine.com/img/shots/cockpit-waiting.webp)
+[Explore the Sessions board, compare two agents and see the iPhone app](https://getvibemachine.com/#tour)
 
 Just curious what your Claude Code sessions have cost? This needs no phone
 and no setup, and sends nothing anywhere:
@@ -33,9 +33,10 @@ Gemini are trademarks of Google.
 - **One coding agent**, installed and signed in with your own account. Any
   one of the three is enough, and you can have more: **Claude Code** (run
   `claude` once in a terminal and sign in), **Codex** (`codex login`), or
-  Google's **Antigravity** CLI (`agy acp --login`). The daemon runs that
-  same, unmodified program; it never sees, stores or forwards your
-  credentials. `vibemachine doctor` says which are ready.
+  Google's **Antigravity** CLI (`agy acp --login`). The daemon uses the
+  sign-in on your Mac. It provides its own pinned Codex runtime by default
+  and uses your local Claude Code or Antigravity installation.
+  `vibemachine doctor` says which are ready.
 - Your repos in one folder (`~/dev` by default; `PROJECTS_DIR` changes it).
 - Optional: **Tailscale** on the Mac and the phone, to reach the Mac away
   from home. Without it the phone finds the Mac on the same Wi-Fi.
@@ -99,16 +100,24 @@ The daemon listens on `127.0.0.1:3005` on the Mac itself.
 Notifications and the turn's Live Activity need Apple's push service. A
 daemon without an APNs key of its own sends them through the Vibe Machine
 push relay (`PUSH_RELAY`), which adds Apple's signature and forwards each
-one immediately. It keeps nothing and logs nothing about them.
+one immediately. The relay receives the push token and payload, which can
+include a session title, command, permission request or Live Activity details.
 `vibemachine doctor` says which way yours go.
 
 The relay is at `https://vibemachine-relay.fly.dev`, and a daemon uses it
-with nothing to set (from 0.1.6; `vibemachine update` on an older one). It
-receives the phone's push token and the notification's text, and nothing
-else about your sessions. To send no pushes at all, put `PUSH_RELAY=off` in
+with nothing to set (from 0.1.6; `vibemachine update` on an older one).
+To send no pushes at all, put `PUSH_RELAY=off` in
 the `.env`: prompts and turn ends then show only while the app is open, and
 there is no Live Activity. `PUSH_RELAY=<address>` uses a relay of your own
 (`npm run relay`, with your own APNs key).
+
+The relay uses device and network identifiers for limits and Apple's delivery
+status to avoid repeated invalid pushes. Successful tokens have a 30-day
+window, rejected ones an hour, and rate limits a minute. Version 0.3.0 of the
+relay indexes these in-memory records with HMAC-SHA256 using a new random key
+per cache on each start. Older versions used the original identifiers. The
+relay code does not log the token or message. Updating a Mac daemon does
+not update a separately hosted relay.
 
 ## What it keeps, and where
 
@@ -124,6 +133,12 @@ files (`~/.codex/sessions`), from the terminal, the desktop app and Vibe
 Machine alike, plus the turns this daemon runs through Gemini; those
 figures stay on the Mac and the phone.
 
+When upgrading from 0.2.0, the daemon makes an owner-only copy of the old
+database, `vibemachine.sqlite.before-v7`, before changing its structure.
+If it cannot finish the copy, the upgrade stops and leaves any earlier
+backup in place. For a full backup, include the rest of the data folder.
+The database copy alone does not contain your attachment or screenshot files.
+
 ## Settings
 
 The `.env` file (copied from `.env.example` by `setup`) has comments on
@@ -131,13 +146,15 @@ each. The ones people change:
 
 | Setting | What it does |
 |---|---|
-| `PROJECTS_DIR` | The folder whose repos the phone can start a session in. Sessions can't start anywhere else. |
+| `PROJECTS_DIR` | The folder whose repos the phone can start a session in. Sessions can't start anywhere else, but for `MAC_DIR`. |
+| `MAC_DIR` | Where a session with no repo runs: a chat, or a task about the Mac itself. The phone lists it first, named after the folder (`Mac` in `DATA_DIR` unless set). The agent asks before it touches anything outside it, as in a repo. |
 | `PERMISSION_MODE` | The mode new sessions start in. `default` sends every permission prompt to the phone. |
 | `DEFAULT_MODEL` | Empty for Claude Code's own default. |
 | `IDLE_MINUTES` | An idle session's process stops after this long; the next prompt resumes it. |
 | `LAN`, `LAN_PORT` | The Wi-Fi listener. `setup` turns it on when Tailscale isn't serving, or serves a tailnet with no iPhone on it. |
 | `CLAUDE_BIN` | Where `claude` is, if the daemon can't find it. |
-| `CODEX_ACP_BIN` | Path to a pre-installed `codex-acp` adapter; otherwise Codex runs via `npx -y @agentclientprotocol/codex-acp@2.13.0`. |
+| `CODEX_ACP_BIN` | Path to a pre-installed `codex-acp` adapter; otherwise Codex runs via `npx -y @agentclientprotocol/codex-acp@2.16.1`. |
+| `CODEX_PATH` | Override the Codex runtime. Defaults to the daemon’s pinned Codex CLI dependency, so model availability does not depend on the adapter’s bundled version. |
 | `AGY_BIN` | Where `agy` (Google's Antigravity CLI) is, if not in `~/.local/bin` or on PATH. |
 | `ANTHROPIC_API_KEY` | Bill Claude Code sessions to an API key instead of your sign-in. |
 
@@ -176,13 +193,104 @@ Because they use Xcode's private simulator interfaces, a future Xcode update
 can break them; if they can't build or stop answering, Live says so and the
 before-and-after screenshots carry on.
 
+## Team sessions and model settings
+
+The iPhone app requires API 7 or later for Team. Version 0.3.0 provides API 8. Pick a Git project with a commit,
+choose two signed-in agents and type one assignment. Both providers receive the
+task and can use your plan allowance. The lead takes your model and effort
+settings. The partner starts with its own defaults.
+
+* **Build & review** starts the lead on a new branch. If it finishes successfully
+  with changes, the reviewer reads the changes, can fix them and leaves a verdict
+  in the same checkout. The daemon waits for the lead's queued follow-ups first.
+* **Compare** runs both agents independently, each on a branch cut from the same
+  commit. Their sessions and branches stay separate through review, including
+  when one returns only a text answer.
+
+Team runs start immediately. They default to Ask and offer Safe as an explicit
+choice. On API 8 or later, **Start on no ask** in the phone’s Settings
+overrides that choice for both agents, including a reviewer. With this setting
+enabled, new tasks queued from the phone also run without approval, even
+if the phone goes offline. Turning it off leaves existing tasks unchanged.
+
+Your main checkout's uncommitted edits stay there. The daemon never
+merges or pushes a team branch. After a keep or discard, the session is read-only.
+
+The app lists the models and effort levels your Mac offers. For Codex, choose
+GPT-6.3 Astra and Persistent for a long task, or Ultra for delegation on models
+that support it. Gemini’s levels also vary by model. Some have no effort menu.
+If the Codex or Gemini adapter cannot confirm your chosen model or effort,
+the prompt stays unsent. Follow-ups sent during a Codex or Gemini turn wait
+on the Mac. Stopping the turn cancels them. They do not survive a daemon restart.
+
+From a terminal in your project, check the reported model IDs first. The run
+commands below start real sessions using your own accounts.
+
+```sh
+vibemachine models codex
+vibemachine models gemini
+vibemachine models claude
+vibemachine new --agent codex --model gpt-6.3-astra --effort persistent . "Investigate the flaky UI tests"
+vibemachine team compare codex claude . "Assess the migration and recommend a rollout"
+vibemachine team review codex gemini --model gpt-6.3-astra --effort persistent . "Add a regression test and fix the retry bug"
+```
+
+Put options before the project folder. Use `--may safe` to allow the queue’s
+limited set of edits and commands. The CLI prints a team ID before launch. If
+the connection drops, repeat the command with `--id <that-uuid>` before the
+folder to recover the same run. Use `vibemachine tasks` to check both branches.
+
+## The queue and autopilot
+
+A project can have a queue of tasks, written on the phone (the Fleet's board) or with
+`vibemachine queue <repo> "<task>"`. A task that is started gets a **git worktree of its own, on a
+branch of its own** cut from the project's HEAD, under
+`<PROJECTS_DIR>/.vibemachine-worktrees/<project>/<task>`, and a session to do it there. The
+project's own checkout is not touched, so tasks and your own sessions don't write over each other.
+When the session's turn ends, whatever it left uncommitted is committed on that branch and the
+task waits for review with the change in a line. **Keep** removes the worktree and leaves the
+branch for you to merge; **Discard** removes both. The daemon never merges or pushes.
+
+**Autopilot** (`vibemachine autopilot on`, or the AUTO key on the phone) starts queued tasks by
+itself, oldest first. It is off until you switch it on, starts nothing that isn't in a queue, runs
+one task at a time unless told more (`max=2`), and holds back a share of the agent's five-hour
+window for you (`reserve=0.3`: it starts nothing once the window is 70% used) and of its week
+(`week=0.2`). It can be kept to hours of the day on the Mac's clock (`hours=22-7` for overnight,
+`hours=any` to lift it) and to a number of tasks started a day (`daily=5`; `daily=0` for no
+number). While it holds back it says why, on the phone and in `vibemachine autopilot`.
+
+**A project's rules** (`vibemachine rule <repo> auto agent=codex review=claude`, or the rules key
+by its name on the phone): autopilot starts a project's tasks only once the project is switched to
+`auto`; `agent=` says who takes a task nobody was named for; `review=` names an agent that looks
+each task's work over before you do. A reviewed task is handed on when its turn ends with changes:
+a second session in the same worktree reads the diff, fixes what it must, and leaves a verdict
+you see beside the change. With `fallback` on (the default; `vibemachine autopilot nofallback`
+turns it off), a task for any agent goes to the next agent ready when the first is at its reserve.
+
+**What a task may do unasked** (`vibemachine queue --may ask|safe|free …`). Explicit `ask` uses
+the agent’s normal permission checks, overriding a daemon configured to bypass prompts.
+`safe` lets its agent edit files and run tests, builds and local git as single
+plain commands (anything piped, chained or redirected, and any other command, still asks);
+`free` never asks. `safe` is not a sandbox: tests run the project's own code. A task that doesn't
+say follows `autopilot ask|noask`.
+
+`vibemachine tasks` also says what came up for review, failed or changed nothing since you last
+looked; `vibemachine tasks seen` starts that again.
+
+Tasks with no explicit permissions use the Mac's usual permission mode unless
+you turn on `vibemachine autopilot noask`. Each agent runs under your sign-in.
+Tasks and reviews count toward your plan limits. Check your provider's terms
+before leaving tasks unattended. You are responsible for the commands they run.
+
 ## Security notes
 
 The daemon runs whichever coding agent you choose (Claude Code, Codex or
 Gemini) as you, in your repos, with the permission mode you choose; the
-phone can switch a session's mode, including to **No ask** (`bypassPermissions`),
-which for Codex and Gemini means the daemon automatically approves every
-tool permission request the agent sends. If you use Codex without
+phone can switch a session's mode, including to **No ask** (`bypassPermissions`).
+The queue's `noask` setting applies only to tasks with no explicit permissions.
+A Git worktree keeps changes on a separate branch. Commands can still affect
+files elsewhere on your Mac. In No ask mode the daemon automatically approves
+every tool permission request Codex and Gemini send. If you use Codex without
 `CODEX_ACP_BIN`, the daemon starts the pinned `@agentclientprotocol/codex-acp`
 adapter via `npx -y`. Anything else running as your user on the Mac could reach
 the daemon on loopback and use the `vibemachine` command's own key, the same

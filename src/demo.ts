@@ -142,9 +142,11 @@ export async function exportDemo(store: Store, sessionId: string, outDir: string
     await run("sips", ["--resampleHeightWidthMax", String(DEMO_MAX_PX), "-s", "format", "jpeg", "-s", "formatOptions", String(DEMO_JPEG_QUALITY), c.path, "--out", out], { timeout: 60_000 });
     captures[ref.id] = { width: ref.width, height: ref.height };
   }
-  // Only the demo's own project is listed: the others are whatever else lives on this Mac.
   const projects = (await fetchJson("/projects")) as { projects: { cwd?: string }[] };
-  const own = projects.projects.filter((p) => typeof p.cwd === "string" && path.resolve(p.cwd) === path.resolve(row.cwd));
+  // Only the demo's own project is listed: the others are whatever else lives on this Mac. Before it,
+  // a stand-in for the Mac's own folder (no repo), as the picker has it.
+  const mac = { name: "Mac", cwd: "/Users/demo/Library/Application Support/VibeMachine/Mac", branch: null, last_commit: null, preview: false, repo: false };
+  const own = [mac, ...projects.projects.filter((p) => typeof p.cwd === "string" && path.resolve(p.cwd) === path.resolve(row.cwd))];
   const since = new Date();
   since.setMonth(since.getMonth() - 1);
   const stats = await fetchJson(`/stats?bucket=day&since=${encodeURIComponent(since.toISOString())}&project=${encodeURIComponent(row.cwd)}`);

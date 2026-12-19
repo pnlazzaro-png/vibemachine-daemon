@@ -94,13 +94,14 @@ export function antigravityLimits(said: unknown, at: string): CodexLimits | null
 export function limitsLine(l: CodexLimits, agent = "codex"): Json {
   const window = (w: CodexLimits["fiveHour"]) => (w ? { utilization: w.utilization, ...(w.resetsAt !== null ? { resetsAt: w.resetsAt } : {}), status: "allowed" } : undefined);
   const five = window(l.fiveHour), seven = window(l.sevenDay);
+  const primary = five ?? seven;
   return {
     type: "rate_limit_event",
     agent,
     rate_limit_info: {
       status: "allowed",
-      rateLimitType: "five_hour",
-      ...(l.fiveHour?.resetsAt != null ? { resetsAt: l.fiveHour.resetsAt } : {}),
+      rateLimitType: five ? "five_hour" : "seven_day",
+      ...(primary?.resetsAt != null ? { resetsAt: primary.resetsAt } : {}),
       unifiedWindows: { ...(five ? { five_hour: five } : {}), ...(seven ? { seven_day: seven } : {}) },
     },
   };

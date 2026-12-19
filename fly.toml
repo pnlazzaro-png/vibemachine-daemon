@@ -5,7 +5,7 @@
 #   fly deploy
 #
 # Then the daemon's default PUSH_RELAY is https://vibemachine-relay.fly.dev (config.ts).
-# Request logging stays off: the relay promises to keep nothing about the pushes it forwards.
+# Keep request logging off. Tokens and message contents must stay out of logs.
 app = "vibemachine-relay"
 primary_region = "iad"
 

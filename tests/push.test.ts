@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { config } from "../src/config.js";
+import "./fixtures/push-key.js";
 import { Store } from "../src/db.js";
 import { Notifier } from "../src/notifier.js";
 import http2 from "node:http2";
@@ -41,7 +42,7 @@ test("live activity payloads", () => {
   assert.equal(end.aps.alert, undefined);
 });
 
-test("provider token is an ES256 JWT for the team", { skip: !config.apns.keyId && "no APNS_KEY_ID in .env" }, () => {
+test("provider token is an ES256 JWT for the team", () => {
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const jwt = providerToken(1_700_000_000_000, privateKey);
   const [h, p, sig] = jwt.split(".");
@@ -58,7 +59,7 @@ test("tokens are hex", () => {
   assert.ok(!validToken(42));
 });
 
-test("notifier: skips a phone watching the session, drops a token Apple says is gone, drives the activity", { skip: !config.apns.keyId && "no APNS_KEY_ID in .env" }, async () => {
+test("notifier: skips a phone watching the session, drops a token Apple says is gone, drives the activity", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vm-push-"));
   const store = new Store(path.join(dir, "t.sqlite"));
   const session = "11111111-1111-1111-1111-111111111111";

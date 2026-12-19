@@ -109,6 +109,19 @@ export class Notifier {
   }
 
   /**
+   * A card whose session this daemon has never heard of: another daemon started it on this phone
+   * (a test copy run from a copy of this one's data did, 2026-12-10, and was then shut down) or
+   * the data folder was reset under it. Nothing will ever move it along, and it sat on PROMPT; it
+   * is ended and dismissed at once through the token the phone has just reported.
+   */
+  async endStray(deviceId: string, token: string, environment: push.PushEnvironment): Promise<boolean> {
+    if (!this.enabled) return false;
+    const r = await push.updateLiveActivity(token, environment, { event: "end", state: ORPHAN_STATE, dismissAt: new Date() }, this.transport);
+    if (!r.ok) this.record(deviceId, this.store.getDevice(deviceId)?.name ?? deviceId, "activity end", r, () => {});
+    return r.ok;
+  }
+
+  /**
    * At startup: every activity still on a Lock Screen belongs to a turn the last daemon was in when
    * it stopped. Nothing will move it along now; it is ended and dismissed at once.
    */

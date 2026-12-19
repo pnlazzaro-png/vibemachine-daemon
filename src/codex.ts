@@ -25,13 +25,14 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { config, daemonRoot, toolPath } from "./config.js";
 import type { ContentBlock } from "./attachments.js";
 import { costOf } from "./pricing.js";
 import { RefusedError, UnavailableError, type ClaudeSessionEvents, type Line, type PermissionDecision, type PermissionRequest } from "./claude.js";
 
-/** The adapter this was written and recorded against; its private extensions move between releases. */
-export const CODEX_ACP = "@agentclientprotocol/codex-acp@2.13.0";
+/** The supported adapter release; its private extensions move between releases. */
+export const CODEX_ACP = "@agentclientprotocol/codex-acp@2.16.1";
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
@@ -101,8 +102,8 @@ export interface AcpAgent {
   ledger: "files" | "turns";
 }
 
-/** Codex's effort levels: Claude Code's (claude.ts) and one above them. One the phone's menu doesn't know is left out there. */
-export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+/** Wire values supported by the phone. Each model advertises its own subset over ACP. */
+export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 
 /** Whether Codex looks signed in here: its own sign-in file is there (CODEX_HOME, else ~/.codex). Never read. */
 export function codexSignedIn(home = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex")): boolean {
@@ -476,6 +477,9 @@ export function turnCost(result: unknown, model: string): number | null {
 // ---------------------------------------------------------------- what an agent offers
 
 interface Offer {
+  /** Only a new, empty probe can name the CLI default. A resumed session has its own settings. */
+  defaultModelValue?: string;
+  probedAt?: string;
   models: { value: string; resolved: string | null; name: string; note: string | null; latest: boolean; efforts: string[]; fast: boolean }[];
   commands: { name: string; description: string; hint: string | null; builtin: boolean }[];
   at: string | null;
@@ -490,6 +494,9 @@ export function acpCatalog(agent: AcpAgent["id"]): Offer {
   if (!offer) {
     try {
       offer = JSON.parse(fs.readFileSync(offerFile(agent), "utf8")) as Offer;
+      // Older versions copied a single list of levels to every model. Keep the
+      // names while the first per-model probe replaces those guesses.
+      if (!offer.probedAt) offer.models = offer.models.map((m) => ({ ...m, efforts: [] }));
     } catch {
       offer = { models: [], commands: [], at: null };
     }
@@ -504,16 +511,22 @@ export const codexCatalog = (): Offer => acpCatalog("codex");
 /** The offer as read from a new session's answer or one of its updates; null when it says nothing of it. */
 export function readOffer(said: unknown, have: Offer, at: string, agent: AcpAgent = ACP_AGENTS.codex): Offer | null {
   const s = obj(said);
-  const next: Offer = { models: have.models, commands: have.commands, at };
+  const next: Offer = { ...have, at };
   let found = false;
   const options = Array.isArray(s.configOptions) ? s.configOptions.map(obj) : [];
   const model = options.find((o) => o.id === "model");
   if (model && Array.isArray(model.options)) {
-    const efforts = ((options.find((o) => o.id === agent.effortOption)?.options as unknown[] | undefined) ?? [])
-      .map((o) => str(obj(o).value) ?? "").filter((e) => agent.efforts.includes(e));
+    const active = str(model.currentValue);
+    const choices = options.find((o) => o.id === agent.effortOption)?.options;
+    const efforts = Array.isArray(choices) ? choices.map((o) => str(obj(o).value) ?? "").filter((e) => agent.efforts.includes(e)) : [];
+    // Both adapters report the selected model's choices. Some Gemini models
+    // omit thought_level entirely. That clears an earlier list for this model.
+    const previous = new Map(have.models.map((m) => [m.value, m.efforts]));
     next.models = model.options.map(obj).flatMap((o) => {
       const value = str(o.value);
-      return value ? [{ value, resolved: value, name: str(o.name) ?? value, note: str(o.description), latest: true, efforts: efforts.length ? efforts : have.models[0]?.efforts ?? [], fast: false }] : [];
+      if (!value) return [];
+      const levels = value === active ? efforts : previous.get(value) ?? [];
+      return [{ value, resolved: value, name: str(o.name) ?? value, note: str(o.description), latest: true, efforts: levels, fast: false }];
     });
     found = true;
   }
@@ -533,8 +546,12 @@ export function noteOffer(said: unknown, agent: AcpAgent["id"] = "codex"): void 
   const next = readOffer(said, have, new Date().toISOString(), ACP_AGENTS[agent]);
   if (!next) return;
   const changed = JSON.stringify([next.models, next.commands]) !== JSON.stringify([have.models, have.commands]);
+  if (changed) saveOffer(agent, next);
+  else offers.set(agent, next);
+}
+
+function saveOffer(agent: AcpAgent["id"], next: Offer): void {
   offers.set(agent, next);
-  if (!changed) return;
   try {
     fs.writeFileSync(offerFile(agent), JSON.stringify(next), { mode: 0o600 });
   } catch {
@@ -562,7 +579,8 @@ export function refreshOffer(force = false, id: AcpAgent["id"] = "codex"): Promi
   if (process.env.NODE_TEST_CONTEXT !== undefined) return Promise.resolve();
   const agent = ACP_AGENTS[id];
   const have = acpCatalog(id);
-  const fresh = have.models.length > 0 && have.at !== null && Date.now() - Date.parse(have.at) < OFFER_FRESH_MS;
+  const checked = have.probedAt;
+  const fresh = have.models.length > 0 && checked && Date.now() - Date.parse(checked) < OFFER_FRESH_MS;
   if (id === "antigravity") {
     if (antigravityBin() === null) return Promise.resolve();
     const known = seenSignedIn.get(id);
@@ -579,6 +597,20 @@ export function refreshOffer(force = false, id: AcpAgent["id"] = "codex"): Promi
       fs.mkdirSync(cwd, { recursive: true });
       probe.start();
       await probe.started();
+      const initial = probe.model;
+      // Check each model on this empty session. A list from one model cannot
+      // tell us if another supports Persistent, Extra high or any effort at all.
+      for (const model of acpCatalog(id).models) {
+        if (model.value === initial) continue;
+        try {
+          await probe.setModel(model.value);
+        } catch {
+          const current = acpCatalog(id);
+          saveOffer(id, { ...current, models: current.models.map((m) => m.value === model.value ? { ...m, efforts: [] } : m) });
+        }
+      }
+      const current = acpCatalog(id);
+      saveOffer(id, { ...current, defaultModelValue: initial, probedAt: new Date().toISOString() });
       seenSignedIn.set(id, true);
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err);
@@ -594,6 +626,12 @@ export function refreshOffer(force = false, id: AcpAgent["id"] = "codex"): Promi
 }
 
 // ---------------------------------------------------------------- the child
+
+/** Resolve the dependency itself. npm can hoist the pinned CLI above the daemon package,
+ * so a hard-coded node_modules/.bin path breaks inside a freshly installed tarball. */
+export function codexRuntime(): string {
+  return fileURLToPath(import.meta.resolve("@openai/codex/bin/codex.js"));
+}
 
 /** How the adapter is run: CODEX_ACP_BIN, one installed beside the daemon, else npx with the pinned release. */
 export function adapterCommand(): { command: string; args: string[] } {
@@ -639,6 +677,8 @@ export class CodexSession extends EventEmitter<ClaudeSessionEvents> {
   /** `session/load` replays the conversation as updates; the stream already has it. */
   private loading = false;
   private inTurn = false;
+  /** A tap on Stop during session/new must also cancel the first, still unsent prompt. */
+  private starting: { content: string | ContentBlock[] } | null = null;
   private startError: string | null = null;
 
   private readonly agent: AcpAgent;
@@ -665,6 +705,8 @@ export class CodexSession extends EventEmitter<ClaudeSessionEvents> {
     this.lines = new CodexLines(opts.id, opts.cwd, opts.model ?? null, this.agent.mode(opts.permissionMode), null, this.agent.id);
   }
 
+  get model(): string { return this.lines.model; }
+
   get pid(): number | undefined {
     return this.child?.pid;
   }
@@ -672,7 +714,13 @@ export class CodexSession extends EventEmitter<ClaudeSessionEvents> {
   start(): void {
     if (this.child) throw new Error("already started");
     const { command, args } = this.agent.command();
-    const child = spawn(command, args, { cwd: this.cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PATH: toolPath } });
+    // The adapter bundles an older Codex. Use our pinned runtime so newly released models
+    // reach the phone, while preserving an explicit CODEX_PATH override.
+    const codexPath = process.env.CODEX_PATH?.trim() || (this.agent.id === "codex" ? codexRuntime() : undefined);
+    const child = spawn(command, args, { cwd: this.cwd, stdio: ["pipe", "pipe", "pipe"], env: {
+      ...process.env, PATH: toolPath,
+      ...(this.agent.id === "codex" ? { CODEX_PATH: codexPath } : {}),
+    } });
     this.child = child;
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
@@ -722,14 +770,24 @@ export class CodexSession extends EventEmitter<ClaudeSessionEvents> {
     const options = Array.isArray(session.configOptions) ? session.configOptions.map(obj) : [];
     const mode = this.agent.mode(this.opts.permissionMode);
     this.lines = new CodexLines(this.id, this.cwd, str(options.find((o) => o.id === "model")?.currentValue), mode, version, this.agent.id);
-    // The session's own choices, where they differ from Codex's: a refusal leaves Codex's.
-    if (str(obj(session.modes).currentModeId) !== mode) await this.request("session/set_mode", { sessionId: this.thread, modeId: mode }).catch(() => undefined);
-    if (this.opts.model) await this.configure("model", this.opts.model).catch(() => undefined);
-    if (this.opts.effort) await this.configure(this.agent.effortOption, this.opts.effort).catch(() => undefined);
+    // Never send a prompt under a silently substituted permission mode, model or effort.
+    if (str(obj(session.modes).currentModeId) !== mode) {
+      await this.request("session/set_mode", { sessionId: this.thread, modeId: mode });
+    }
+    if (this.opts.model) await this.configure("model", this.opts.model);
+    if (this.opts.effort) await this.configure(this.agent.effortOption, this.opts.effort);
   }
 
   private async configure(configId: string, value: string): Promise<void> {
-    const r = await this.request("session/set_config_option", { sessionId: this.thread, configId, value });
+    const r = await this.request("session/set_config_option", { sessionId: this.thread, configId, value }).catch((error: Error) => {
+      throw new RefusedError(`${this.agent.name} refused ${configId} “${value}” (${error.message}). Choose another setting.`);
+    });
+    const options = Array.isArray(r.configOptions) ? r.configOptions.map(obj) : [];
+    const option = options.find((o) => o.id === configId);
+    if (option?.currentValue !== value) {
+      throw new RefusedError(`${this.agent.name} did not confirm ${configId} “${value}”. Choose another setting.`);
+    }
+    this.opts.onOffer?.(r);
     this.lines.update({ sessionUpdate: "config_option_update", configOptions: r.configOptions });
   }
 
@@ -737,20 +795,29 @@ export class CodexSession extends EventEmitter<ClaudeSessionEvents> {
   prompt(content: string | ContentBlock[]): void {
     if (this.startError) throw new UnavailableError(this.startError);
     if (!this.child || this.exited) throw new Error("session process is not running");
+    if (this.starting || this.inTurn) throw new RefusedError("A prompt is already in progress.");
     void this.run(content);
   }
 
   private async run(content: string | ContentBlock[]): Promise<void> {
     const say = (lines: Line[]) => { for (const line of lines) this.emit("line", line); };
+    const turn = this.starting = { content };
     try {
       await this.ready;
     } catch (err) {
+      if (this.starting !== turn || this.exited) return;
+      this.starting = null;
       const why = err instanceof Error ? err.message : String(err);
       say(this.lines.turn(content));
       if (/auth|sign|log ?in|credential/i.test(why)) seenSignedIn.set(this.agent.id, false);
       say(this.lines.failure(/auth|sign|log ?in|credential/i.test(why) ? this.agent.notSignedIn : `${this.agent.name} couldn't start: ${why}`));
+      // A rejected handshake is permanent for this process. Let the next prompt retry
+      // with a fresh adapter after the user has changed the settings or signed in.
+      this.end();
       return;
     }
+    if (this.starting !== turn || this.exited) return;
+    this.starting = null;
     this.inTurn = true;
     say(this.lines.turn(content));
     const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content.map((b) =>
@@ -782,6 +849,12 @@ export class CodexSession extends EventEmitter<ClaudeSessionEvents> {
   }
 
   async interrupt(): Promise<unknown> {
+    if (this.starting) {
+      const { content } = this.starting;
+      this.starting = null;
+      for (const line of [...this.lines.turn(content), ...this.lines.result({ stopReason: "cancelled" })]) this.emit("line", line);
+      return {};
+    }
     if (!this.thread || !this.inTurn) return {};
     // What was being asked is no longer a question.
     for (const [requestId, asked] of this.asked) {
@@ -817,6 +890,7 @@ export class CodexSession extends EventEmitter<ClaudeSessionEvents> {
 
   /** Close stdin; the adapter ends with it. */
   end(): void {
+    this.starting = null;
     this.child?.stdin.end();
     setTimeout(() => { if (!this.exited) this.kill(); }, 5_000).unref();
   }

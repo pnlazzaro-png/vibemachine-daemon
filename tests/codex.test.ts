@@ -293,3 +293,32 @@ test("antigravity: the ledger counts the turns the daemon runs: the prompt, the 
   assert.equal((store.db.prepare(`SELECT title FROM transcripts WHERE session_id = 'sess'`).get() as { title: string }).title, "Commit the fix");
   store.close();
 });
+
+test("codex: Persistent and Ultra belong only to the models that offered them", () => {
+  const offer = (currentValue: string, levels: string[]) => ({ configOptions: [
+    { id: "model", currentValue, options: ["astra", "sol", "luna"].map((value) => ({ value })) },
+    { id: "reasoning_effort", options: levels.map((value) => ({ value })) },
+  ] });
+  const initial = readOffer(offer("astra", ["low", "ultra", "persistent"]), { models: [], commands: [], at: null }, "1")!;
+  assert.deepEqual(initial.models.map((m) => m.efforts), [["low", "ultra", "persistent"], [], []]);
+  const sol = readOffer(offer("sol", ["low", "ultra"]), initial, "2")!;
+  const lunar = readOffer(offer("luna", ["low", "unknown"]), sol, "3")!;
+  assert.deepEqual(lunar.models.map((m) => m.efforts), [["low", "ultra", "persistent"], ["low", "ultra"], ["low"]]);
+  const lost = readOffer(offer("astra", ["max"]), lunar, "4")!;
+  assert.deepEqual(lost.models[0]?.efforts, ["max"]);
+});
+
+test("gemini: each model has its own levels and an orchestrator may have no effort control", () => {
+  const response = (currentValue: string, levels?: string[]) => ({ configOptions: [
+    { id: "model", currentValue, options: ["neon", "carbon", "orchestrator"].map((value) => ({ value })) },
+    ...(levels ? [{ id: "thought_level", options: levels.map((value) => ({ value })) }] : []),
+  ] });
+  const gemini = ACP_AGENTS.antigravity;
+  const first = readOffer(response("neon", ["high", "xhigh"]), { models: [], commands: [], at: null }, "1", gemini)!;
+  assert.deepEqual(first.models.map(m => m.efforts), [["high", "xhigh"], [], []]);
+  const second = readOffer(response("carbon", ["high"]), first, "2", gemini)!;
+  const third = readOffer(response("orchestrator"), second, "3", gemini)!;
+  assert.deepEqual(third.models.map(m => m.efforts), [["high", "xhigh"], ["high"], []]);
+  const changed = readOffer(response("neon"), third, "4", gemini)!;
+  assert.deepEqual(changed.models.map(m => m.efforts), [[], ["high"], []]);
+});

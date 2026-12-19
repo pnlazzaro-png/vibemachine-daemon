@@ -21,13 +21,55 @@ export interface SessionRow {
   turns: number;
   /** When it was swiped out of the phone's list; null while it is in it. A new prompt brings it back. */
   archived_at: string | null;
+  continue_at?: string | null;
   /** Which agent runs it: null is Claude Code (every session before 2026-12-05), else `codex` or `antigravity`. */
   agent: string | null;
   /** The agent's own id for the conversation, where it isn't ours (Codex's thread), to load it again. */
   agent_thread: string | null;
+  /** The project (its folder) a queued task's session belongs to: the session itself runs in a
+   *  worktree of it (queue.ts). Null for a session started in its project's own folder. */
+  origin: string | null;
   last_seq: number;
   created_at: string;
   updated_at: string;
+}
+
+/** A piece of work in a project's queue (queue.ts). */
+export type TaskStatus = "queued" | "running" | "reviewing" | "review" | "done" | "failed" | "discarded";
+
+export interface TaskRow {
+  id: string;
+  /** The project's own folder. */
+  cwd: string;
+  prompt: string;
+  title: string;
+  /** Who is to run it; null leaves it to the first agent that is ready on the Mac. */
+  agent: string | null;
+  status: TaskStatus;
+  /** The session that ran it, once started. */
+  session_id: string | null;
+  /** Its branch and worktree, while they exist; the commit the branch was cut from. */
+  branch: string | null;
+  worktree: string | null;
+  base: string | null;
+  /** What it came to: the change in a line ("3 files changed, …"), or why it failed. */
+  note: string | null;
+  created_at: string;
+  started_at: string | null;
+  ended_at: string | null;
+  /** What its agent may do unasked: "ask", "safe" (edits, tests and git) or "free" (anything). Null
+   *  follows autopilot's "tasks run without asking". */
+  permission: string | null;
+  /** The agent that looks the work over before it comes to the user (a hand-off), if any; the
+   *  session it did so in; and what it said. */
+  reviewer: string | null;
+  review_session_id: string | null;
+  verdict: string | null;
+  /** A single explicit team launch, and any pinned settings for this worker. */
+  team_id: string | null;
+  team_mode: string | null;
+  model: string | null;
+  effort: string | null;
 }
 
 export interface EventRow {
@@ -94,9 +136,12 @@ export interface ActivityTokenRow {
  * first (`VACUUM INTO`, so the copy is compact), keeping only the newest copy. A database from
  * before versioning (user_version 0) has version 1's schema and is just marked. Version 2 (2026-10-31):
  * sessions.archived_at. Version 3 (2026-12-08): sessions.agent, sessions.agent_thread, codex_files,
- * usage.agent.
+ * usage.agent. Version 4 (2026-12-10): tasks, settings, sessions.origin (the queue and autopilot).
+ * Version 5 (2026-12-11): tasks.permission, reviewer, review_session_id, verdict.
+ * Version 6 adds sessions.continue_at, a one-shot UTC deadline.
+ * Version 7 groups team runs and remembers worker settings on tasks.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 7;
 
 export class Store {
   readonly db: DatabaseSync;
@@ -108,7 +153,14 @@ export class Store {
     this.db.exec("PRAGMA busy_timeout = 5000");
     const found = (this.db.prepare(`PRAGMA user_version`).get() as { user_version: number }).user_version;
     const existing = (this.db.prepare(`SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'sessions'`).get() as { n: number }).n > 0;
-    if (path !== ":memory:" && existing && found > 0 && found < schemaVersion) this.backup(path, schemaVersion);
+    if (path !== ":memory:" && existing && found > 0 && found < schemaVersion) {
+      try {
+        this.backup(path, schemaVersion);
+      } catch (error) {
+        this.db.close();
+        throw error;
+      }
+    }
     if (found > schemaVersion) console.warn(`db: written by a newer daemon (schema ${found}, this one knows ${schemaVersion}); run vibemachine update`);
     // The streams, prompts and push tokens are the user's alone: owner-only, whatever the umask was.
     if (path !== ":memory:") {
@@ -137,6 +189,7 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS sessions_recent ON sessions(updated_at DESC, id);
       CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id TEXT NOT NULL,
@@ -169,6 +222,26 @@ export class Store {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS captures_session ON captures(session_id, turn);
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        cwd TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        title TEXT NOT NULL,
+        agent TEXT,
+        status TEXT NOT NULL,
+        session_id TEXT,
+        branch TEXT,
+        worktree TEXT,
+        base TEXT,
+        note TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        ended_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS activity_tokens (
         device_id TEXT NOT NULL,
         session_id TEXT NOT NULL,
@@ -255,7 +328,11 @@ export class Store {
     `);
     // Columns added after the first release.
     this.addColumns("devices", ["push_token", "push_environment", "push_error", "activity_start_token", "push_kinds"]);
-    this.addColumns("sessions", ["effort", "archived_at", "agent", "agent_thread"]);
+    this.addColumns("sessions", ["effort", "archived_at", "agent", "agent_thread", "origin", "continue_at"]);
+    this.addColumns("tasks", ["permission", "reviewer", "review_session_id", "verdict", "team_id", "team_mode", "model", "effort"]);
+    this.db.exec("CREATE INDEX IF NOT EXISTS tasks_team ON tasks(team_id) WHERE team_id IS NOT NULL");
+    this.db.exec("CREATE INDEX IF NOT EXISTS tasks_owner ON tasks(session_id) WHERE session_id IS NOT NULL");
+    this.db.exec("CREATE INDEX IF NOT EXISTS tasks_reviewer ON tasks(review_session_id) WHERE review_session_id IS NOT NULL");
     // When a tool finished (the ship times need it): the ledger reads every transcript again to
     // fill it in for the rows it already has (inserts are ignored, the updates land).
     if (this.addColumns("activity", ["done_ts"]).length > 0) this.db.exec(`DELETE FROM usage_files`);
@@ -268,14 +345,30 @@ export class Store {
     if (found < schemaVersion) this.db.exec(`PRAGMA user_version = ${Math.floor(schemaVersion)}`);
   }
 
-  /** A compact copy of the database before a migration; older copies go. */
+  /** Build the next copy privately, on the same volume. If the disk fills up,
+   * the current database and the previous good copy both stay in place. */
   private backup(path: string, version: number): void {
     const dir = nodePath.dirname(path);
-    const base = nodePath.basename(path);
-    const target = nodePath.join(dir, `${base}.before-v${version}`);
-    for (const f of fs.readdirSync(dir)) if (f.startsWith(`${base}.before-v`)) fs.rmSync(nodePath.join(dir, f), { force: true });
-    this.db.prepare(`VACUUM INTO ?`).run(target);
-    fs.chmodSync(target, 0o600);
+    const prefix = nodePath.basename(path) + ".before-v";
+    const target = nodePath.join(dir, prefix + version);
+    const temp = fs.mkdtempSync(nodePath.join(dir, ".vm-backup-"));
+    try {
+      const copy = nodePath.join(temp, "copy.sqlite");
+      this.db.prepare("VACUUM INTO ?").run(copy);
+      fs.chmodSync(copy, 0o600);
+      const fd = fs.openSync(copy, "r");
+      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.renameSync(copy, target);
+    } finally {
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+    for (const file of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!file.isFile() || !file.name.startsWith(prefix)) continue;
+      const suffix = file.name.slice(prefix.length);
+      if (/^[1-9]\d*$/.test(suffix) && Number(suffix) < version) {
+        fs.rmSync(nodePath.join(dir, file.name), { force: true });
+      }
+    }
     console.log(`db: copied to ${target} before the schema moves to version ${version}`);
   }
 
@@ -293,14 +386,74 @@ export class Store {
 
   // Sessions
 
-  insertSession(s: Omit<SessionRow, "cost_usd" | "turns" | "last_seq" | "summary" | "updated_at" | "effort" | "archived_at" | "agent" | "agent_thread"> & { effort?: string | null; agent?: string | null }): SessionRow {
+  setContinueAt(ids: string[], at: string | null): void {
+    this.db.prepare(`UPDATE sessions SET continue_at = ? WHERE id IN (${ids.map(() => "?").join(",")})`).run(at, ...ids);
+  }
+
+  dueContinuations(now: string): SessionRow[] {
+    return this.db.prepare("SELECT * FROM sessions WHERE continue_at <= ?").all(now) as unknown as SessionRow[];
+  }
+
+  insertSession(s: Omit<SessionRow, "cost_usd" | "turns" | "last_seq" | "summary" | "updated_at" | "effort" | "archived_at" | "agent" | "agent_thread" | "origin"> & { effort?: string | null; agent?: string | null; origin?: string | null }): SessionRow {
     this.db
       .prepare(
-        `INSERT INTO sessions (id, title, cwd, model, effort, permission_mode, status, created_at, updated_at, agent)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sessions (id, title, cwd, model, effort, permission_mode, status, created_at, updated_at, agent, origin)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(s.id, s.title, s.cwd, s.model, s.effort ?? null, s.permission_mode, s.status, s.created_at, s.created_at, s.agent ?? null);
+      .run(s.id, s.title, s.cwd, s.model, s.effort ?? null, s.permission_mode, s.status, s.created_at, s.created_at, s.agent ?? null, s.origin ?? null);
     return this.getSession(s.id)!;
+  }
+
+  // The queue (queue.ts)
+
+  insertTask(t: Pick<TaskRow, "id" | "cwd" | "prompt" | "title" | "agent" | "created_at"> & Partial<Pick<TaskRow, "permission" | "reviewer">>): TaskRow {
+    this.db.prepare(`INSERT INTO tasks (id, cwd, prompt, title, agent, status, created_at, permission, reviewer) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)`).run(t.id, t.cwd, t.prompt, t.title, t.agent, t.created_at, t.permission ?? null, t.reviewer ?? null);
+    return this.getTask(t.id)!;
+  }
+
+  /** Include finished and discarded runs so replaying a lost response can never launch them again. */
+  teamTasks(id: string): TaskRow[] {
+    return this.db.prepare("SELECT * FROM tasks WHERE team_id = ? ORDER BY rowid").all(id) as unknown as TaskRow[];
+  }
+
+  taskForSession(session: string): TaskRow | undefined {
+    return this.db.prepare("SELECT * FROM tasks WHERE session_id = ? OR review_session_id = ? LIMIT 1").get(session, session) as TaskRow | undefined;
+  }
+
+  getTask(id: string): TaskRow | undefined {
+    return this.db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as TaskRow | undefined;
+  }
+
+  /** Every task not thrown away, in the order they were queued: the order they are taken in. (By
+   *  the row's own number, not the clock: two queued in the same millisecond were once taken by
+   *  their ids, the newer first.) */
+  listTasks(): TaskRow[] {
+    return this.db.prepare(`SELECT * FROM tasks WHERE status != 'discarded' ORDER BY rowid`).all() as unknown as TaskRow[];
+  }
+
+  updateTask(id: string, fields: Partial<Omit<TaskRow, "id" | "cwd" | "prompt" | "created_at">>): TaskRow | undefined {
+    const keys = Object.keys(fields) as (keyof typeof fields)[];
+    if (keys.length > 0) {
+      this.db.prepare(`UPDATE tasks SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE id = ?`).run(...keys.map((k) => fields[k] ?? null), id);
+    }
+    return this.getTask(id);
+  }
+
+  /** How many tasks were started at or after `iso`, the thrown-away ones too (autopilot's cap for a day). */
+  tasksStartedSince(iso: string): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS n FROM tasks WHERE started_at >= ?`).get(iso) as { n: number }).n;
+  }
+
+  deleteTask(id: string): void {
+    this.db.prepare(`DELETE FROM tasks WHERE id = ?`).run(id);
+  }
+
+  getSetting(key: string): string | null {
+    return (this.db.prepare(`SELECT value FROM settings WHERE key = ?`).get(key) as { value: string } | undefined)?.value ?? null;
+  }
+
+  setSetting(key: string, value: string): void {
+    this.db.prepare(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(key, value);
   }
 
   getSession(id: string): SessionRow | undefined {
@@ -313,7 +466,23 @@ export class Store {
   }
 
   listSessions(limit = 100): SessionRow[] {
-    return this.db.prepare(`SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?`).all(limit) as unknown as SessionRow[];
+    // Keep the first paint small without ever hiding a permission, active turn or timer.
+    // The phone also needs to distinguish one session from several, even after a bulk archive.
+    return this.db.prepare(`
+      SELECT * FROM sessions WHERE rowid IN (
+        SELECT rowid FROM sessions ORDER BY updated_at DESC, id LIMIT ?
+      ) OR status IN ('starting', 'running', 'waiting') OR continue_at IS NOT NULL OR rowid IN (
+        SELECT rowid FROM sessions WHERE archived_at IS NULL ORDER BY updated_at DESC, id LIMIT 2
+      ) ORDER BY updated_at DESC, id`).all(limit) as unknown as SessionRow[];
+  }
+
+  /** An append-only session id's row number is stable while work is resumed or archived.
+   * Using an offset into updated_at here would skip rows as their order changes. */
+  sessionHistory(before = Number.MAX_SAFE_INTEGER): { sessions: SessionRow[]; next: number | null } {
+    const rows = this.db.prepare("SELECT rowid AS cursor, * FROM sessions WHERE rowid < ? ORDER BY rowid DESC LIMIT 201")
+      .all(before) as unknown as (SessionRow & { cursor: number })[];
+    const next = rows.length > 200 ? rows[199]!.cursor : null;
+    return { sessions: rows.slice(0, 200).map(({ cursor, ...row }) => row), next };
   }
 
   updateSession(id: string, patch: Partial<Pick<SessionRow, "status" | "summary" | "cost_usd" | "turns" | "title" | "last_seq" | "model" | "effort" | "permission_mode" | "agent_thread">>): SessionRow | undefined {
@@ -327,7 +496,7 @@ export class Store {
 
   /** In or out of the list, without moving it in the list's order (updated_at stays). */
   setArchived(id: string, archived: boolean): SessionRow | undefined {
-    this.db.prepare(`UPDATE sessions SET archived_at = ? WHERE id = ?`).run(archived ? new Date().toISOString() : null, id);
+    this.db.prepare(`UPDATE sessions SET continue_at = NULL, archived_at = ? WHERE id = ?`).run(archived ? new Date().toISOString() : null, id);
     return this.getSession(id);
   }
 

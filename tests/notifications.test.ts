@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { config } from "../src/config.js";
+import "./fixtures/push-key.js";
 import { Store } from "../src/db.js";
 import { Notifier, PUSH_DEFAULTS, pushKinds } from "../src/notifier.js";
 import { buildPush, turnEndPush } from "../src/sessions.js";
@@ -51,7 +51,7 @@ test("a build's end: an upload that landed, a build that failed, nothing for a s
 });
 
 // The send goes through the transport only with an APNs key to sign it (push.ts), as push.test.ts's notifier test.
-test("the notifier sends a phone only the kinds it wants", { skip: !config.apns.keyId && "no APNS_KEY_ID in .env" }, async () => {
+test("the notifier sends a phone only the kinds it wants", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vm-kinds-"));
   const store = new Store(path.join(dir, "t.sqlite"));
   const session = "22222222-2222-2222-2222-222222222222";
@@ -88,6 +88,12 @@ test("the notifier sends a phone only the kinds it wants", { skip: !config.apns.
     await notifier2.activity({ sessionId: session, event: "update", state: { stage: "flight" }, alert: { title: "NEW RECORD", body: "shipped in 4:12" }, alertKind: "shipped" });
     assert.equal(payloads.length, 1);
     assert.equal(payloads[0]!.aps.alert, undefined, "the card, without the banner");
+    // A card for a session this daemon never had is ended and dismissed at once, through its own token.
+    payloads.length = 0;
+    assert.equal(await notifier2.endStray("duo", "12".repeat(32), "production"), true);
+    assert.equal(payloads.length, 1);
+    assert.equal(payloads[0]!.aps.event, "end");
+    assert.ok(payloads[0]!.aps["dismissal-date"] <= Math.floor(Date.now() / 1000), "dismissed now, not left to be read");
   } finally {
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -14,6 +14,10 @@ const server = startServer(store, sessions, ledger);
 // Codex's plan limits are in its session files, which the ledger follows: the sessions' gauges hear them from there.
 ledger.on("codexLimits", (limits) => sessions.codexLimits(limits));
 ledger.start();
+const continuations = setInterval(() => {
+  void sessions.runContinuations().catch(error => console.error("Continue timer failed", error));
+}, 5000);
+continuations.unref();
 // Screenshots are kept a week (each screen's newest always, as the next turn's before), and any
 // full-resolution originals left from before the phone got small JPEGs a few days; checked at start and hourly.
 const prune = (): void => {
@@ -41,15 +45,21 @@ pruning.unref();
 
 console.log(`claude: ${config.claudeBin}; model: ${config.defaultModel || "(Claude Code default)"}; permission mode: ${config.defaultPermissionMode}`);
 
-function shutdown(signal: string): void {
+let closing = false;
+async function shutdown(signal: string): Promise<void> {
+  if (closing) return;
+  closing = true;
   console.log(`${signal}: closing`);
-  sessions.shutdown();
+  clearInterval(continuations);
+  clearInterval(pruning);
   ledger.stop();
-  server.close();
-  setTimeout(() => {
-    store.close();
-    process.exit(0);
-  }, 500).unref();
+  const closed = new Promise<void>((done) => server.close(() => done()));
+  const children = sessions.shutdown();
+  // A hung tool cannot hold up an update indefinitely. Its exit handler normally completes
+  // before this deadline, including the child process's own forced shutdown grace period.
+  await Promise.race([Promise.all([closed, children]), new Promise<void>((done) => setTimeout(done, 12_000))]);
+  store.close();
+  process.exit(0);
 }
 // Every session on the phone is a child of this process, so dying takes every running turn with
 // it. An error nobody caught (a full disk under a write, a handler's bug) is said in the log and

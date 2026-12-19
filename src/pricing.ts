@@ -14,13 +14,14 @@ export interface Price {
 const gpt = (input: number, cached: number, output: number): Price => ({ input, output, cacheRead: cached, cacheWrite5m: input, cacheWrite1h: input });
 
 /**
- * The models Codex runs, at OpenAI's standard list prices as read on 2026-12-04
- * (developers.openai.com/api/docs/pricing). A Codex session under a ChatGPT sign-in is told tokens
+ * The models Codex runs, at OpenAI's standard list prices as read on 2026-12-04 and again on
+ * 2026-12-12, when 6.3 Astra went in (developers.openai.com/api/docs/pricing). A Codex session under a ChatGPT sign-in is told tokens
  * only, so its dollars are worked out here (codex.ts). Up to 272,000 tokens of prompt: a longer one
  * is dearer (twice the input, half again the output), which a turn's totals don't tell apart, and
  * Codex's window is shorter than that anyway. The pro models have no cached price: input's.
  */
 const OPENAI: [string, Price][] = [
+  ["gpt-6.3-astra", gpt(8, 0.4, 40)],
   ["gpt-6.2-astra", gpt(8, 0.4, 40)],
   ["gpt-6.2-sol", gpt(2, 0.1, 10)],
   ["gpt-6.1-sol", gpt(2, 0.1, 10)],

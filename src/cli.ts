@@ -22,13 +22,29 @@
 //   vm forget <device-id>
 //   vm sessions
 //   vm projects                   repos a session can start in
-//   vm new <cwd> [-f file]… <prompt…>   start a session (-f attaches a file, as the phone does)
+//   vm models <claude|codex|gemini>    list the models and effort levels reported on this Mac
+//   vm new [--agent a] [--model m] [--effort e] <cwd> [-f file]… <prompt…>
+//   vm team <compare|review> <lead> <partner> [--model m] [--effort e] [--may ask|safe|free] [--id uuid] <cwd> <prompt…>
 //   vm say <id> [-f file]… <prompt…>    another turn (resumes if the child is gone)
 //   vm set <id> model=<m> effort=<e>    change the model or effort (an empty value resets)
 //   vm pending <id>               list permission prompts waiting on you
 //   vm allow <id> <request-id>    answer a permission prompt
 //   vm deny <id> <request-id> [why]
 //   vm interrupt <id>
+//   vm tasks                      every project's queue, how autopilot stands, each project's rules, and what
+//                                 came up since you last looked (`vm tasks seen` starts that again)
+//   vm queue [--agent a] [--may ask|safe|free] [--review a|none] <cwd> <prompt…>
+//                                 a task in a project's queue (run in a worktree, on its own branch): who
+//                                 runs it, what it may do unasked (safe: edits, tests and local git), and
+//                                 who looks it over before you do
+//   vm rule <cwd> [auto|manual] [agent=a|any] [review=a|none]   a project's rules: whether autopilot may
+//                                 start its tasks (manual until you say), who takes a task nobody was
+//                                 named for, and who reviews each one
+//   vm run <task> | keep <task> | discard <task> | unqueue <task>   start it now; keep its branch; throw it away; take it out
+//   vm autopilot [on|off] [reserve=0.3] [week=0.2] [max=1] [hours=22-7|any] [daily=0] [ask|noask]
+//                                 start queued tasks by itself while the plan has room (of its five hours
+//                                 and of its week), in the hours and up to the number a day it is given;
+//                                 noask lets every task run commands without asking
 //   vm archive <id>               out of the phone's list (unarchive <id> puts it back; so does a prompt)
 //   vm preview <id>               screenshot the project's app in the simulator now
 //   vm tail <id> [since]          follow the stream (summarised)
@@ -42,7 +58,7 @@ import path from "node:path";
 import WebSocket from "ws";
 import { signingString } from "./auth.js";
 import { cliName, config, packageVersion } from "./config.js";
-import { Store } from "./db.js";
+import { Store, type TaskRow } from "./db.js";
 import { exportDemo } from "./demo.js";
 import { doctor, pairingTarget, printChecks, printPairing, restartDaemon, restartWhenIdle, setup, uninstall, update } from "./setup.js";
 import { statsReport, type StatsQuery } from "./stats.js";
@@ -210,7 +226,31 @@ function usage(): string {
   return lines.map((l) => l.replace(/^\/\/   (vm )?/, (_m, vm: string | undefined) => (vm ? `${cliName} ` : ""))).join("\n");
 }
 
-const COMMANDS = ["setup", "restart", "update", "uninstall", "doctor", "pair", "devices", "forget", "sessions", "projects", "new", "say", "set", "pending", "allow", "deny", "interrupt", "archive", "unarchive", "preview", "stats", "export-demo", "tail"];
+const COMMANDS = ["setup", "restart", "update", "uninstall", "doctor", "pair", "devices", "forget", "sessions", "projects", "models", "new", "team", "say", "set", "pending", "tasks", "queue", "rule", "run", "keep", "discard", "unqueue", "autopilot", "allow", "deny", "interrupt", "archive", "unarchive", "preview", "stats", "export-demo", "tail"];
+
+function provider(word: string | undefined): string {
+  if (word === "gemini") return "antigravity";
+  if (word === "claude" || word === "codex" || word === "antigravity") return word;
+  throw new Error("Choose claude, codex or gemini.");
+}
+
+// Flags end at the project. A prompt containing "--may safe" never changes permissions.
+function launchArgs(rest: string[], team = false) {
+  const options = new Map<string, string>();
+  const flags = team ? ["--model", "--effort", "--id", "--may"] : ["--model", "--effort", "--agent"];
+  while (rest[0]?.startsWith("--")) {
+    const flag = rest.shift()!;
+    if (flag === "--") break;
+    if (!flags.includes(flag) || options.has(flag)) throw new Error(`Unexpected option ${flag}`);
+    const value = rest.shift();
+    if (!value?.trim() || value.startsWith("--")) throw new Error(`${flag} needs a value`);
+    options.set(flag, value.trim());
+  }
+  const [folder, ...args] = rest;
+  if (!folder || !args.length) throw new Error("Give a project folder and a prompt.");
+  const model = options.get("--model"), effort = options.get("--effort");
+  return { cwd: path.resolve(folder), args, options, settings: { ...(model ? { model } : {}), ...(effort ? { effort } : {}) } };
+}
 
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -280,17 +320,43 @@ async function main(): Promise<void> {
       return;
     }
     if (cmd === "projects") {
-      const { projects } = (await call(key, "GET", "/projects")) as { projects: { name: string; cwd: string; branch: string | null; last_commit: string | null; preview: boolean }[] };
-      for (const p of projects) console.log(`${p.name.padEnd(16)} ${(p.branch ?? "-").padEnd(10)} ${p.last_commit?.slice(0, 10) ?? "-"}  ${p.preview ? "preview" : ""}  ${p.cwd}`);
+      const { projects } = (await call(key, "GET", "/projects")) as { projects: { name: string; cwd: string; branch: string | null; last_commit: string | null; preview: boolean; repo?: boolean }[] };
+      for (const p of projects) console.log(`${p.name.padEnd(16)} ${(p.branch ?? "-").padEnd(10)} ${p.last_commit?.slice(0, 10) ?? "-"}  ${p.preview ? "preview" : p.repo === false ? "no repo" : ""}  ${p.cwd}`);
+      return;
+    }
+    if (cmd === "models") {
+      const agent = provider(rest[0]);
+      const { models } = (await call(key, "GET", `/catalog?agent=${agent}`)) as { models: { value: string; efforts: string[] }[] };
+      if (!models.length) throw new Error("No model list yet. Check the agent’s sign-in and try again.");
+      for (const model of models) console.log(`${model.value}  ${model.efforts.join(" ")}`.trim());
       return;
     }
     if (cmd === "new") {
-      // `vm new --agent codex <cwd> <prompt…>`: Claude Code unless it says.
-      const agent = rest[0] === "--agent" ? rest[1] : undefined;
-      const [cwd, ...args] = agent ? rest.slice(2) : rest;
+      const { cwd, args, options, settings } = launchArgs(rest);
+      const agent = options.has("--agent") ? provider(options.get("--agent")) : undefined;
       const { files, words } = splitFiles(args);
-      const { session } = (await call(key, "POST", "/sessions", { cwd: path.resolve(cwd ?? "."), prompt: words.join(" "), attachments: files.map(attachmentFrom), ...(agent ? { agent } : {}) })) as { session: { id: string } };
+      const { session } = (await call(key, "POST", "/sessions", { cwd, prompt: words.join(" "), attachments: files.map(attachmentFrom), ...settings, ...(agent ? { agent } : {}) })) as { session: { id: string } };
       console.log(session.id);
+      return;
+    }
+    if (cmd === "team") {
+      const [mode, first, second, ...input] = rest;
+      if (mode !== "compare" && mode !== "review") throw new Error(`Use ${cliName} team compare or ${cliName} team review.`);
+      const lead = provider(first), partner = provider(second);
+      if (lead === partner) throw new Error("Choose two different agents.");
+      const { cwd, args, options, settings } = launchArgs(input, true);
+      const id = options.get("--id") ?? randomUUID();
+      const permission = options.get("--may") ?? "ask";
+      if (permission !== "ask" && permission !== "safe" && permission !== "free") throw new Error("Team permissions must be ask, safe or free.");
+      // Print the key before the request, so even a lost response can be retried safely.
+      console.error(`Team ${id}. For an interrupted request, retry the same command with --id ${id} before the folder.`);
+      const { tasks } = (await call(key, "POST", "/tasks/team", {
+        id, mode, lead, partner, cwd, permission, prompt: args.join(" "), ...settings,
+      })) as { tasks: TaskRow[] };
+      for (const t of tasks) {
+        console.log([t.id, t.agent, t.status, t.session_id, t.branch, t.status === "failed" ? t.note : null].filter(Boolean).join("  "));
+        if (t.status === "failed") process.exitCode = 1;
+      }
       return;
     }
     if (cmd === "say") {
@@ -324,6 +390,85 @@ async function main(): Promise<void> {
     }
     if (cmd === "interrupt") {
       await call(key, "POST", `/sessions/${rest[0]}/interrupt`);
+      return;
+    }
+    if (cmd === "tasks") {
+      if (rest[0] === "seen") await call(key, "POST", "/tasks/report/seen");
+      const { tasks, autopilot, projects, report } = (await call(key, "GET", "/tasks")) as {
+        tasks: { id: string; cwd: string; title: string; status: string; agent: string | null; branch: string | null; note: string | null; permission?: string | null; reviewer?: string | null; verdict?: string | null }[];
+        autopilot: { state: string; reason: string };
+        projects?: Record<string, { auto: boolean; agent: string | null; reviewer: string | null }>;
+        report?: { since: string; review: number; failed: number; nothing: number };
+      };
+      console.log(`autopilot: ${autopilot.state}${autopilot.reason ? ` (${autopilot.reason})` : ""}`);
+      if (report) console.log(`since ${report.since.slice(0, 16).replace("T", " ")}Z: ${report.review} up for review, ${report.failed} failed, ${report.nothing} changed nothing`);
+      for (const [cwd, r] of Object.entries(projects ?? {})) console.log(`rule  ${path.basename(cwd)}: ${r.auto ? "auto" : "manual"}, ${r.agent ?? "any agent"}, ${r.reviewer ? `reviewed by ${r.reviewer}` : "no reviewer"}`);
+      for (const t of tasks) {
+        const how = [t.agent, t.permission, t.reviewer ? `review:${t.reviewer}` : null].filter(Boolean).join(" ");
+        console.log(`${t.id}  ${t.status.padEnd(9)}  ${path.basename(t.cwd)}  ${t.title}${how ? `  (${how})` : ""}${t.branch ? `  [${t.branch}]` : ""}${t.note ? `  ${t.note}` : ""}${t.verdict ? `\n    review: ${t.verdict}` : ""}`);
+      }
+      return;
+    }
+    if (cmd === "queue") {
+      // `vm queue [--agent codex] [--may safe] [--review codex] <cwd> <prompt…>`: whichever agent is ready unless it says.
+      const flags: Record<string, string> = {};
+      while (rest[0] === "--agent" || rest[0] === "--may" || rest[0] === "--review") {
+        const [flag, value] = rest.splice(0, 2);
+        if (!value) throw new Error(`${flag} needs a value`);
+        flags[flag!] = value;
+      }
+      const [cwd, ...words] = rest;
+      const body = { cwd: path.resolve(cwd ?? "."), prompt: words.join(" "), ...(flags["--agent"] ? { agent: flags["--agent"] } : {}), ...(flags["--may"] ? { permission: flags["--may"] } : {}), ...(flags["--review"] ? { reviewer: flags["--review"] } : {}) };
+      const { task } = (await call(key, "POST", "/tasks", body)) as { task: { id: string } };
+      console.log(task.id);
+      return;
+    }
+    if (cmd === "rule") {
+      const [cwd, ...words] = rest;
+      if (!cwd) throw new Error("usage: vm rule <cwd> [auto|manual] [agent=<agent>|any] [review=<agent>|none]");
+      const body: Record<string, unknown> = { cwd: path.resolve(cwd) };
+      for (const word of words) {
+        if (word === "auto" || word === "manual") body.auto = word === "auto";
+        else if (word.startsWith("agent=")) body.agent = word.slice(6);
+        else if (word.startsWith("review=")) body.reviewer = word.slice(7);
+        else throw new Error(`expected auto, manual, agent=<agent>|any or review=<agent>|none, got ${word}`);
+      }
+      const { rule } = (await call(key, "POST", "/tasks/rules", body)) as { rule: { auto: boolean; agent: string | null; reviewer: string | null } };
+      console.log(`${path.basename(String(body.cwd))}: ${rule.auto ? "autopilot may start its tasks" : "its tasks wait for Run"}, ${rule.agent ?? "any agent"}, ${rule.reviewer ? `reviewed by ${rule.reviewer}` : "no reviewer"}`);
+      return;
+    }
+    if (cmd === "run" || cmd === "keep" || cmd === "discard" || cmd === "unqueue") {
+      const action = cmd === "run" ? "start" : cmd === "keep" ? "accept" : cmd === "unqueue" ? "cancel" : "discard";
+      const reply = (await call(key, "POST", `/tasks/${rest[0]}/${action}`)) as { task?: { status: string; branch: string | null; note: string | null } };
+      if (reply.task) console.log(`${reply.task.status}${reply.task.branch ? `  [${reply.task.branch}]` : ""}${reply.task.note ? `  ${reply.task.note}` : ""}`);
+      return;
+    }
+    if (cmd === "autopilot") {
+      // `vm autopilot` says how it stands; `on` / `off`, `reserve=0.3`, `max=2` change it.
+      const body: Record<string, unknown> = {};
+      for (const word of rest) {
+        if (word === "on" || word === "off") body.enabled = word === "on";
+        else if (word.startsWith("reserve=")) body.reserve = Number(word.slice(8));
+        else if (word.startsWith("max=")) body.max_at_once = Number(word.slice(4));
+        else if (word === "ask" || word === "noask") body.no_ask = word === "noask";
+        else if (word.startsWith("week=")) body.week_reserve = Number(word.slice(5));
+        else if (word === "hours=any") body.hours = null;
+        else if (/^hours=\d{1,2}-\d{1,2}$/.test(word)) {
+          const [from, to] = word.slice(6).split("-").map(Number);
+          body.hours = { from, to };
+        } else if (word.startsWith("daily=")) body.daily_max = Number(word.slice(6));
+        else if (word === "fallback" || word === "nofallback") body.fallback = word === "fallback";
+        else throw new Error(`expected on, off, reserve=<0…0.9>, week=<0…0.9>, max=<1…4>, hours=<22-7|any>, daily=<0…50>, ask or noask, got ${word}`);
+      }
+      const a = (await call(key, rest.length ? "POST" : "GET", "/autopilot", rest.length ? body : undefined)) as { settings: { enabled: boolean; reserve: number; max_at_once: number; no_ask: boolean; week_reserve?: number; hours?: { from: number; to: number } | null; daily_max?: number }; state: string; reason: string };
+      const t = a.settings;
+      const more = [
+        t.week_reserve !== undefined ? ` and ${Math.round(t.week_reserve * 100)}% of the week` : "",
+        `, ${t.max_at_once} at once`,
+        t.hours ? `, between ${t.hours.from}:00 and ${t.hours.to}:00` : "",
+        t.daily_max ? `, ${t.daily_max} a day at most` : "",
+      ].join("");
+      console.log(`${a.state}${a.reason ? ` (${a.reason})` : ""}: holds back ${Math.round(t.reserve * 100)}% of the five hours${more}, tasks ${t.no_ask ? "run without asking" : "ask before commands"}`);
       return;
     }
     if (cmd === "archive" || cmd === "unarchive") {

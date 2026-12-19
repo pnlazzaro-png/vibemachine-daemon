@@ -5,8 +5,8 @@ import path from "node:path";
 import { test } from "node:test";
 import { codexLimits, codexSource, limitsLine, type CodexLimits } from "../src/codexusage.js";
 import { Store } from "../src/db.js";
-import { sessionMeter } from "../src/turnactivity.js";
-import { UsageLedger } from "../src/usage.js";
+import { sessionMeter, TurnTracker, weekMeter } from "../src/turnactivity.js";
+import { reprice, UsageLedger } from "../src/usage.js";
 
 // A Codex session file as Codex 0.172 writes one (the shapes read on 2026-12-04), cut to what the ledger reads.
 const THREAD = "01a24427-90af-7521-9c01-8c8213cbc91c";
@@ -95,6 +95,21 @@ test("codex usage: limits newly written are news, and read as the gauge reads Cl
   store.close();
 });
 
+test("Codex weekly-only plans drive the session gauge and Live Activity with the weekly reset", () => {
+  const resetsAt = 1797732825;
+  const limits = codexLimits({ rate_limits: { primary: { used_percent: 7, window_minutes: 10080, resets_at: resetsAt }, secondary: null } }, THREAD, at(0))!;
+  const line = limitsLine(limits);
+  const meter = sessionMeter(line);
+  assert.deepEqual(meter, { utilization: 0.07, resetsAt, agent: "codex", weekly: true });
+  assert.deepEqual(weekMeter(line), { utilization: 0.07, resetsAt });
+  assert.equal(sessionMeter({ ...line, agent: "claude" }), null);
+  const tracker = new TurnTracker(resetsAt - 60, meter, () => (resetsAt - 1) * 1000);
+  const state = tracker.state;
+  assert.equal(state.session, 0.07);
+  assert.equal(state.sessionWeekly, true);
+  assert.equal(state.sessionResetsAt, resetsAt);
+});
+
 test("codex usage: who was driving, from the client's name", () => {
   assert.deepEqual(["vibemachine", "codex_work_desktop", "codex_cli_rs", "vm-acp-spike", null].map(codexSource), ["phone", "desktop", "terminal", "other", "other"]);
 });
@@ -118,4 +133,35 @@ test("stats: each agent's share of the span and its own plan's windows, side by 
   assert.deepEqual([by.codex!.requests, by.codex!.sessions, by.codex!.five_hour?.utilization, by.codex!.seven_day?.utilization], [2, 1, 0.4, 0.125]);
   assert.equal(report.windows.five_hour?.utilization, 0.82, "Claude's own windows are still Claude's alone");
   store.close();
+});
+
+test("codex usage: what was kept before its model had a price is priced once it has one", () => {
+  const { store } = rig();
+  const call = store.db.prepare(
+    `INSERT INTO usage (id, session_id, cwd, source, model, ts, day, input, output, cache_read, cache_write_5m, cache_write_1h, thinking, cost_usd, sidechain, agent) VALUES (?, 's', '/tmp', 'phone', ?, ?, '2026-12-12', 2442, 617, 344960, 0, 0, 19, ?, 0, 'codex')`,
+  );
+  call.run("unpriced", "gpt-6.3-astra", at(1), null);
+  call.run("mystery", "gpt-oss", at(2), null);
+  call.run("priced", "gpt-6.3-astra", at(3), 1.5);
+  const want = (2442 * 8 + 344960 * 0.4 + 617 * 40) / 1e6;
+  const result = (extra: object) => ({ type: "result", subtype: "success", usage: { input_tokens: 2442, output_tokens: 617, cache_read_input_tokens: 344960, cache_creation_input_tokens: 0 }, modelUsage: { "gpt-6.3-astra": {} }, ...extra });
+  const session = (id: string, agent: string | null) => store.insertSession({ id, title: id, cwd: "/tmp", model: "gpt-6.3-astra", permission_mode: "default", status: "idle", created_at: at(0), agent });
+  session("codex-1", "codex");
+  session("claude-1", null);
+  const bare = store.appendEvent("codex-1", result({})).seq;
+  const said = store.appendEvent("codex-1", result({ total_cost_usd: 0.25 })).seq;
+  const failed = store.appendEvent("codex-1", { type: "result", subtype: "error_during_execution", usage: {} }).seq;
+  const claude = store.appendEvent("claude-1", result({})).seq;
+
+  assert.deepEqual(reprice(store.db), { calls: 1, turns: 1 });
+  const cost = (id: string) => (store.db.prepare(`SELECT cost_usd FROM usage WHERE id = ?`).get(id) as { cost_usd: number | null }).cost_usd;
+  assert.ok(Math.abs(cost("unpriced")! - want) < 1e-12);
+  assert.equal(cost("mystery"), null, "still no price for it");
+  assert.equal(cost("priced"), 1.5, "a price already there is left");
+  const line = (seq: number) => JSON.parse((store.db.prepare(`SELECT json FROM events WHERE seq = ?`).get(seq) as { json: string }).json) as { total_cost_usd?: number };
+  assert.ok(Math.abs(line(bare).total_cost_usd! - want) < 1e-12);
+  assert.equal(line(said).total_cost_usd, 0.25);
+  assert.equal(line(failed).total_cost_usd, undefined, "a turn with no tokens has no cost");
+  assert.equal(line(claude).total_cost_usd, undefined, "Claude Code says its own");
+  assert.deepEqual(reprice(store.db), { calls: 0, turns: 0 }, "nothing twice");
 });

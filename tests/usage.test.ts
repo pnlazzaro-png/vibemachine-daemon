@@ -63,6 +63,7 @@ test("pricing: the hour's cache write, matching the CLI's own figure", () => {
   assert.equal(priceFor("claude-sonnet-5-5")?.cacheRead, 0.1, "its own row, not Sonnet 5's");
   assert.equal(priceFor("claude-sonnet-5")?.cacheRead, 0.2);
   assert.deepEqual(priceFor("claude-haiku-5-5"), { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.2 });
+  assert.deepEqual(priceFor("gpt-6.3-astra"), { input: 8, output: 40, cacheRead: 0.4, cacheWrite5m: 8, cacheWrite1h: 8 });
   assert.equal(priceFor("gpt-oss"), null);
   assert.equal(costOf("mystery", { input: 1, output: 1, cacheRead: 0, cacheWrite5m: 0, cacheWrite1h: 0 }), null);
 });

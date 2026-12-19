@@ -1,5 +1,10 @@
-node_modules
-dist
-.env
-*.p8
-tests
+# The remote builder only needs the relay's build inputs.
+**
+!Dockerfile
+!.dockerignore
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/
+!src/**/*.ts
+!src/*.ts

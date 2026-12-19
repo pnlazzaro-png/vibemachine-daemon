@@ -3,9 +3,11 @@
 //   GET  /health                           (no auth) liveness
 //   POST /pair                             (no auth) {code, device_id, name, public_key}
 //   GET  /sessions
+//   GET  /sessions/history?before=         compact history, newest insertions first
 //   GET  /sessions/:id                     session + pending permission prompts
+//   GET  /sessions/:id/brief               {prompt, reply, tool}: bounded text for the selected session
 //   GET  /sessions/:id/events?since=&limit=
-//   POST /sessions                         {cwd, prompt, title?, model?, effort?, permission_mode?, attachments?}
+//   POST /sessions                         {cwd?, prompt, title?, model?, effort?, permission_mode?, attachments?}
 //   POST /sessions/:id/prompt              {prompt, attachments?: [{name, media_type, data (base64)}]}
 //   GET  /catalog?session_id=|cwd=|agent=  {models, commands, at}: what Claude Code offers there (catalog.ts), or Codex
 //   GET  /agents                           {agents: [{id, name, ready, note}]}: who can run a session on this Mac
@@ -23,6 +25,17 @@
 //   GET  /attachments/:id/poster           a video's first frame (image/jpeg), made when first asked for
 //   GET  /projects                         repos a session can start in
 //   GET  /stats?since=&until=&bucket=day|month&project=   the usage ledger for a span (stats.ts)
+//   GET  /tasks                            {tasks, autopilot, projects, report}: every project's queue, what autopilot is
+//                                          doing, each project's rules by its folder ({auto, agent, reviewer}), and what
+//                                          came up since the user last looked ({since, review, failed, nothing, tasks}) (queue.ts)
+//   POST /tasks                            {cwd, prompt, agent?, permission?: ask|safe|free, reviewer?: an agent | "none"} → {task}
+//   POST /tasks/team                       {id, cwd, prompt, mode: review|compare, lead, partner, permission: ask|safe|free, model?, effort?} → {tasks}
+//   POST /tasks/rules                      {cwd, auto?, agent?, reviewer?} a project's rules; only what is named changes → {rule}
+//   POST /tasks/report/seen                the report has been read: it starts again from now → {report}
+//   POST /tasks/:id/start|accept|discard   run it now (a worktree, a branch, a session); keep its branch; throw it away → {task}
+//   POST /tasks/:id/cancel                 a queued task out of the queue
+//   GET  /autopilot                        {settings: {enabled, reserve, max_at_once, no_ask, week_reserve, hours: {from, to} | null, daily_max}, state, reason}
+//   POST /autopilot                        any of those settings → the same
 //   POST /diagnostics                      a MetricKit payload from the phone (crashes, hangs), kept under DATA_DIR/diagnostics
 //   POST /devices/me/push                 {token, environment} APNs device token (or token: null)
 //   GET  /devices/me/notifications        which pushes this phone gets: {kinds: {permission, turn_done, stopped, shipped, build_failed}}
@@ -43,9 +56,10 @@
 //                                         {"type":"live","state":"stands","angle","orientation"} says how it stands
 //                                         (at the start and after a move; angle null: no hinge)
 // server → client: {"type":"hello","version","api","min_app_api","sessions"} | {"type":"session","session"} | {"type":"event","session_id","seq","ts","event"}
-//   | {"type":"meter","utilization","resets_at","agent"} (the newest five-hour reading of a plan, from any session:
+//   | {"type":"meter","utilization","resets_at","agent","weekly"} (the newest usage reading of a plan, from any session:
 //     Claude's, or the ChatGPT plan Codex runs under when `agent` is "codex"; a session's gauge takes its own agent's)
 //                  | {"type":"backlog_done","session_id","seq"} | {"type":"stats_changed"} | {"type":"error","message"}
+//                  | {"type":"tasks_changed"} (the queue or autopilot moved: fetch /tasks again)
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -59,9 +73,10 @@ import { config, packageVersion, toolPath } from "./config.js";
 import type { EventRow, Store } from "./db.js";
 import { saveDiagnostic } from "./diagnostics.js";
 import { Notifier, PUSH_KINDS, pushKinds } from "./notifier.js";
+import { QueueManager } from "./queue.js";
 import { STAGES, STAGE_STATUSES, type PipelineLine, type Stage, type StageStatus } from "./pipeline.js";
 import { clipPath, servedCopy } from "./preview.js";
-import { listProjects } from "./projects.js";
+import { listProjects, macFolder, sessionFolderAllowed } from "./projects.js";
 import { Live, VIEWER_BEHIND_BYTES, type Viewer } from "./live.js";
 import { detectedPreview, projectConfig } from "./project.js";
 import { findDevice } from "./simulator.js";
@@ -72,6 +87,7 @@ import { statsReport } from "./stats.js";
 import { planUsage } from "./planusage.js";
 import { catalogFor } from "./catalog.js";
 import { execFile } from "node:child_process";
+import { sessionBrief } from "./brief.js";
 import { ACP_AGENTS, acpAgent, acpCatalog, refreshOffer } from "./codex.js";
 import { trimForRelay } from "./trim.js";
 import type { UsageLedger } from "./usage.js";
@@ -81,10 +97,15 @@ const VERSION = packageVersion;
  *  MIN_APP_API is the oldest app this daemon still serves (the app checks both, Core/Compatibility.swift). */
 /** 2 (2026-11-13): a permission's allow may carry `updated_input` (an `AskUserQuestion`'s answers). */
 /** 3 (2026-12-04): the simulator live on the socket (`live_start`, `live_touch`; live.ts). */
-export const API = 3;
+/** 4 (2026-12-10): the queue and autopilot (`/tasks`, `/autopilot`, `tasks_changed`; a session's `origin`).
+ *  5 (2026-12-11): a project's rules, a task's permission and reviewer (status `reviewing`, `verdict`), the report.
+ *  6: one-shot continue timers (POST /sessions/continue, sessions.continue_at).
+ *  7: paged history, session briefs, model-specific efforts, team runs and queued follow-ups.
+ *  8 (2026-12-19): a team run may be `free` (no ask), as a task may. */
+export const API = 8;
 export const MIN_APP_API = 1;
 /** The `/sessions/:id/<action>` routes; any other action is a route this daemon doesn't know. */
-const SESSION_ACTIONS = new Set(["events", "prompt", "settings", "permission", "interrupt", "stop", "preview", "pipeline", "archive"]);
+const SESSION_ACTIONS = new Set(["brief", "events", "prompt", "settings", "permission", "interrupt", "stop", "preview", "pipeline", "archive"]);
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string, readonly extra: Record<string, unknown> = {}) {
@@ -131,9 +152,9 @@ function askClaude(): void {
   });
 }
 
-/** The five-hour reading as the phone's gauge takes it: utilization 0…1, the reset in unix seconds. */
-function meterMessage(meter: { utilization: number; resetsAt?: number; agent?: string }): string {
-  return JSON.stringify({ type: "meter", utilization: meter.utilization, resets_at: meter.resetsAt ?? null, agent: meter.agent ?? "claude" });
+/** The account reading as the phone's gauge takes it: utilization 0…1, the reset in unix seconds. */
+function meterMessage(meter: { utilization: number; resetsAt?: number; agent?: string; weekly?: boolean }): string {
+  return JSON.stringify({ type: "meter", utilization: meter.utilization, resets_at: meter.resetsAt ?? null, agent: meter.agent ?? "claude", ...(meter.weekly ? { weekly: true } : {}) });
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -220,10 +241,21 @@ function settable(body: Json, key: string): string | null | undefined {
   if (typeof v !== "string") throw new HttpError(400, `${key} must be a string or null`);
   return v.trim();
 }
-/** `agent`: whose levels. Codex has one Claude Code's `--effort` would refuse, Antigravity fewer. */
-function effortOrThrow(value: string | null | undefined, agent?: string | null): string | null | undefined {
-  const levels: readonly string[] = acpAgent(agent)?.efforts ?? EFFORT_LEVELS;
+/** Reject a known mismatch before creating a session, worktree or trial receipt. An
+ * uncatalogued model still needs an exact acknowledgement from the live adapter. */
+function effortOrThrow(value: string | null | undefined, agent?: string | null, model?: string | null): string | null | undefined {
+  const adapter = acpAgent(agent);
+  const levels: readonly string[] = adapter?.efforts ?? EFFORT_LEVELS;
   if (value && !levels.includes(value)) throw new HttpError(400, `effort must be one of ${levels.join(", ")}`);
+  if (value && adapter) {
+    const catalog = acpCatalog(adapter.id);
+    const selected = catalog.models.find((m) => m.value === (model ?? catalog.defaultModelValue));
+    const explicit = value === "persistent" || value === "ultra";
+    if ((explicit && (!model || !selected)) || (selected && !selected.efforts.includes(value))) {
+      const name = value === "xhigh" ? "Extra high" : value[0]!.toUpperCase() + value.slice(1);
+      throw new HttpError(400, `Choose a ${adapter.name} model that offers ${name} on this Mac or reset the effort to Default.`);
+    }
+  }
   return value;
 }
 function attachmentsOrThrow(body: Json) {
@@ -283,6 +315,11 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     return false;
   };
   const notifier = new Notifier(store, watching);
+  // Who can take a task nobody was named for: the agents ready on this Mac, Claude Code first when it is one.
+  const queue = new QueueManager(store, sessions, () => [
+    ...(claudeReady.ready ? (["claude"] as const) : []),
+    ...Object.values(ACP_AGENTS).filter((a) => a.signedIn()).map((a) => a.id),
+  ]);
   const pairing = new PairingGuard();
 
   const server = http.createServer((req, res) => {
@@ -345,7 +382,19 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     const auth = authenticate(store, req, body);
     if (!auth.ok) throw new HttpError(401, auth.reason ?? "unauthorized");
 
+    if (url.pathname === "/sessions/continue" && method === "POST") {
+      const { turns, at } = parseJson(body);
+      if (!turns || typeof turns !== "object" || Array.isArray(turns) || (at !== null && typeof at !== "number"))
+        throw new BadRequestError("Expected session turn counts and a timestamp in milliseconds or null.");
+      return sendJson(res, 200, { sessions: sessions.scheduleContinue(turns as Json, at) });
+    }
     if (url.pathname === "/sessions" && method === "GET") return sendJson(res, 200, { sessions: sessions.list() });
+    if (url.pathname === "/sessions/history" && method === "GET") {
+      const value = url.searchParams.get("before");
+      if (value !== null && (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))))
+        throw new BadRequestError("Invalid session history cursor.");
+      return sendJson(res, 200, sessions.history(value === null ? undefined : Number(value)));
+    }
     if (url.pathname === "/projects" && method === "GET") return sendJson(res, 200, { projects: await listProjects() });
     if (url.pathname === "/agents" && method === "GET") {
       // Who can run a session here: each of the three once it is installed and signed in on this
@@ -360,8 +409,18 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     }
     const asked = url.pathname === "/catalog" && method === "GET" ? acpAgent(url.searchParams.get("agent")) ?? acpAgent(sessions.get(url.searchParams.get("session_id") ?? "")?.agent) : null;
     if (asked) {
-      // Asked of the agent in the background when there is nothing kept, or it has gone stale: this answer doesn't wait.
-      void refreshOffer(false, asked.id);
+      // Normally served from disk. On a fresh install an immediate empty answer used to
+      // leave the model menu blank for the entire session, even if the probe finished
+      // a moment later. Give that first probe a bounded head start. Each provider has
+      // its own request, so this never holds up the others or a normal Send.
+      const pending = refreshOffer(false, asked.id);
+      const cached = acpCatalog(asked.id);
+      if (!cached.models.length || !cached.probedAt) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([pending, new Promise<void>((done) => { timer = setTimeout(done, 4_000); })]);
+        } finally { clearTimeout(timer); }
+      }
       return sendJson(res, 200, acpCatalog(asked.id));
     }
     if (url.pathname === "/catalog" && method === "GET") {
@@ -369,15 +428,54 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       const session = url.searchParams.get("session_id");
       const asked = session ? sessions.get(session)?.cwd : url.searchParams.get("cwd");
       let cwd = config.projectsDir;
-      if (asked && fs.existsSync(config.projectsDir)) {
-        // As for a session's cwd: only a folder under PROJECTS_DIR is entered.
-        const root = fs.realpathSync(config.projectsDir);
-        const real = fs.existsSync(asked) ? fs.realpathSync(asked) : null;
-        if (real && (real === root || real.startsWith(root + path.sep)) && fs.statSync(real).isDirectory()) cwd = real;
-      }
+      // As for a session's cwd: only a folder under PROJECTS_DIR, or the Mac's own, is entered.
+      if (asked && fs.existsSync(asked) && fs.statSync(asked).isDirectory() && sessionFolderAllowed(asked)) cwd = fs.realpathSync(asked);
       const catalog = await catalogFor(cwd);
       return sendJson(res, 200, catalog ?? { models: [], commands: [], at: null });
     }
+    if (url.pathname === "/tasks" && method === "GET") return sendJson(res, 200, { tasks: queue.list(), autopilot: queue.autopilot(), projects: queue.rules(), report: queue.report() });
+    if (url.pathname === "/tasks/rules" && method === "POST") {
+      const json = parseJson(body);
+      return sendJson(res, 200, { rule: queue.setRule(requireString(json, "cwd"), json) });
+    }
+    if (url.pathname === "/tasks/report/seen" && method === "POST") return sendJson(res, 200, { report: queue.seen() });
+    if (url.pathname === "/tasks/team" && method === "POST") {
+      const json = parseJson(body);
+      const id = requireString(json, "id");
+      const lead = requireString(json, "lead");
+      const model = optionalString(json, "model");
+      if (model && !MODEL_NAME.test(model)) throw new HttpError(400, "model must be a model name or alias");
+      // A retry after a lost response still returns the original assignments if
+      // the model has since been retired. queue.team compares all request fields.
+      const requested = optionalString(json, "effort");
+      const effort = store.teamTasks(id.toLowerCase()).length ? requested : effortOrThrow(requested, lead, model);
+      const tasks = await queue.team({ id, cwd: requireString(json, "cwd"),
+        prompt: requireString(json, "prompt"), mode: requireString(json, "mode"), lead,
+        partner: requireString(json, "partner"), permission: requireString(json, "permission"),
+        ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+      return sendJson(res, 200, { tasks });
+    }
+    if (url.pathname === "/tasks" && method === "POST") {
+      const json = parseJson(body);
+      const agent = typeof json.agent === "string" && json.agent ? json.agent : null;
+      if (agent && !(AGENTS as readonly string[]).includes(agent)) throw new HttpError(400, `agent must be one of ${AGENTS.join(", ")}`);
+      const permission = typeof json.permission === "string" && json.permission ? json.permission : null;
+      const reviewer = typeof json.reviewer === "string" && json.reviewer ? json.reviewer : null;
+      if (reviewer && reviewer !== "none" && !(AGENTS as readonly string[]).includes(reviewer)) throw new HttpError(400, `reviewer must be one of ${AGENTS.join(", ")}, or none`);
+      return sendJson(res, 200, { task: queue.add({ cwd: requireString(json, "cwd"), prompt: requireString(json, "prompt"), agent, permission, reviewer }) });
+    }
+    const taskRoute = /^\/tasks\/([0-9a-fA-F-]{36})\/(start|accept|discard|cancel)$/.exec(url.pathname);
+    if (taskRoute && method === "POST") {
+      const [, taskId, action] = taskRoute;
+      if (action === "cancel") {
+        queue.cancel(taskId!);
+        return sendJson(res, 200, { ok: true });
+      }
+      const task = action === "start" ? await queue.start(taskId!) : action === "accept" ? await queue.accept(taskId!) : await queue.discard(taskId!);
+      return sendJson(res, 200, { task });
+    }
+    if (url.pathname === "/autopilot" && method === "GET") return sendJson(res, 200, queue.autopilot());
+    if (url.pathname === "/autopilot" && method === "POST") return sendJson(res, 200, queue.setAutopilot(parseJson(body)));
     if (url.pathname === "/stats" && method === "GET") {
       const instant = (key: string): string | null => {
         const v = url.searchParams.get(key);
@@ -436,7 +534,13 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       if (json.kind === "start") store.setActivityStartToken(auth.deviceId!, json.token.toLowerCase());
       else {
         const sessionId = requireString(json, "session_id");
-        if (!sessions.get(sessionId)) throw new HttpError(404, "no such session");
+        if (!sessions.get(sessionId)) {
+          // A card for a session that isn't this daemon's: end it on the phone, then say so (a
+          // newer app puts the card away itself on hearing this).
+          const ended = await notifier.endStray(auth.deviceId!, json.token.toLowerCase(), environmentFrom(json.environment)).catch(() => false);
+          console.log(`[${sessionId.slice(0, 8)}] Live Activity token for a session this daemon doesn't have, from ${store.getDevice(auth.deviceId!)?.name ?? auth.deviceId}: ${ended ? "its card ended" : "its card could not be ended"}`);
+          throw new HttpError(404, "no such session");
+        }
         store.setActivityToken(auth.deviceId!, sessionId, json.token.toLowerCase(), environmentFrom(json.environment));
         console.log(`[${sessionId.slice(0, 8)}] Live Activity token from ${store.getDevice(auth.deviceId!)?.name ?? auth.deviceId}`);
         sessions.activityTokenArrived(sessionId);
@@ -509,10 +613,11 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       const prompt = attachments.length > 0 ? (optionalString(json, "prompt") ?? "") : requireString(json, "prompt");
       const agent = optionalString(json, "agent");
       if (agent && !(AGENTS as readonly string[]).includes(agent)) throw new HttpError(400, `agent must be one of ${AGENTS.join(", ")}`);
-      const effort = effortOrThrow(optionalString(json, "effort"), agent);
+      const effort = effortOrThrow(optionalString(json, "effort"), agent, model);
       const row = await sessions.create({
         ...(acpAgent(agent) ? { agent: acpAgent(agent)!.id } : {}),
-        cwd: requireString(json, "cwd"),
+        // No repo named: the Mac's own folder (a chat, or a task about the Mac itself).
+        cwd: optionalString(json, "cwd") ?? macFolder(),
         prompt,
         ...(optionalString(json, "title") ? { title: optionalString(json, "title")! } : {}),
         ...(optionalString(json, "model") ? { model: optionalString(json, "model")! } : {}),
@@ -533,6 +638,8 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
 
       if (!action && method === "GET") return sendJson(res, 200, { session: row, pending: sessions.pendingPermissions(id) });
 
+      if (action === "brief" && method === "GET") return sendJson(res, 200, sessionBrief(store, id));
+
       if (action === "events" && method === "GET") {
         const since = Number(url.searchParams.get("since") ?? 0) || 0;
         const limit = Math.min(Number(url.searchParams.get("limit") ?? 2000) || 2000, 5000);
@@ -552,7 +659,13 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
         const model = settable(json, "model");
         // To the CLI's argv when the child is next started, as on `POST /sessions`.
         if (model && !MODEL_NAME.test(model)) throw new HttpError(400, "model must be a model name or alias");
-        const effort = effortOrThrow(settable(json, "effort"), sessions.get(id)?.agent);
+        const requested = settable(json, "effort");
+        let effort = effortOrThrow(requested, row.agent, model === undefined ? row.model : model);
+        const adapter = acpAgent(row.agent);
+        if (adapter && model !== undefined && model !== row.model && requested === undefined && row.effort) {
+          const target = acpCatalog(adapter.id).models.find((m) => m.value === model);
+          if (!target?.efforts.includes(row.effort) || row.effort === "persistent" || row.effort === "ultra") effort = null;
+        }
         const permissionMode = optionalString(json, "permission_mode");
         if (permissionMode && !(PERMISSION_MODES as readonly string[]).includes(permissionMode)) throw new HttpError(400, `permission_mode must be one of ${PERMISSION_MODES.join(", ")}`);
         if (model === undefined && effort === undefined && !permissionMode) throw new HttpError(400, "nothing to change: give model, effort or permission_mode");
@@ -645,6 +758,8 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
   server.close = ((cb?: (err?: Error) => void) => {
     if (!closing) {
       closing = true;
+      clearInterval(heartbeat);
+      queue.stop();
       live.stopAll();
       for (const ws of wss.clients) ws.terminate();
       wss.close();
@@ -778,6 +893,10 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     const payload = JSON.stringify({ type: "stats_changed" });
     for (const ws of subscriptions.keys()) if (ws.readyState === WebSocket.OPEN) ws.send(payload);
   };
+  queue.on("changed", () => {
+    const payload = JSON.stringify({ type: "tasks_changed" });
+    for (const ws of subscriptions.keys()) if (ws.readyState === WebSocket.OPEN) ws.send(payload);
+  });
   ledger?.on("changed", () => {
     if (noticeTimer) return;
     const wait = Math.max(lastNotice + STATS_NOTICE_MS - Date.now(), 0);

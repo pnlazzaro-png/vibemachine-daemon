@@ -28,7 +28,7 @@ function str(name: string, fallback: string): string {
   const v = process.env[name]?.trim();
   return v ? v : fallback;
 }
-/** The Vibe Machine push relay (fly.toml): it holds the app's APNs key, and keeps nothing it forwards. */
+/** The Vibe Machine push relay (fly.toml) holds the app's APNs key and signs each push. */
 export const PUBLIC_PUSH_RELAY = "https://vibemachine-relay.fly.dev";
 /**
  * PUSH_RELAY as set: unset or empty is the public relay, "off" (or "none", "0", "false") is no
@@ -98,6 +98,8 @@ export const config = {
   pairingMinutes: num("PAIRING_MINUTES", 10),
   /** Where the repos a session can start in live. */
   projectsDir: expandHome(str("PROJECTS_DIR", "~/dev")),
+  /** Where a session with no repo runs (a chat, a task about the Mac itself). Empty: "Mac" in DATA_DIR. */
+  macDir: expandHome(str("MAC_DIR", "")),
   /** Also serve the routes over HTTPS on the Wi-Fi (lan.ts), for a phone without Tailscale. */
   lan: ["1", "true", "yes"].includes((process.env.LAN ?? "").trim().toLowerCase()),
   lanPort: num("LAN_PORT", 3006),
@@ -113,4 +115,6 @@ export const config = {
 };
 
 fs.mkdirSync(config.dataDir, { recursive: true });
+// The folder's name is what the phone calls it (a session's project is its folder's name).
+if (!config.macDir) config.macDir = path.join(config.dataDir, "Mac");
 export const dbPath = path.join(config.dataDir, "vibemachine.sqlite");

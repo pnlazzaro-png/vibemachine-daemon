@@ -11,12 +11,13 @@
 //
 // Codex's calls are in the same ledger, read from Codex's own session files (codexusage.ts).
 import { EventEmitter } from "node:events";
+import type { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Store } from "./db.js";
 import { applyCodexLine, newCodexFile, type CodexFile, type CodexLimits } from "./codexusage.js";
-import { costOf } from "./pricing.js";
+import { costOf, priceFor } from "./pricing.js";
 
 /** How long the scan reads before letting the event loop run. */
 const SCAN_SLICE_MS = 20;
@@ -120,6 +121,48 @@ const CLAUDE_ROOT = path.join(os.homedir(), ".claude", "projects");
 /** Limits older than this when read are history (a first scan, a file caught up on), not news for the gauge. */
 const LIMITS_NEWS_MS = 10 * 60 * 1000;
 
+/**
+ * Puts a price on what was kept before its model had one here: a model an agent starts running
+ * ahead of its row in pricing.ts leaves its calls in the ledger, and its turns in a session's
+ * stream, with tokens and no dollars. Once the row is in, the next start fills them in: the
+ * ledger's calls, and the turn-end lines of the agents whose dollars are worked out here (Claude
+ * Code says its own). A turn kept that way is priced whole at its one model.
+ */
+export function reprice(db: DatabaseSync): { calls: number; turns: number } {
+  let calls = 0;
+  for (const { model } of db.prepare(`SELECT DISTINCT model FROM usage WHERE cost_usd IS NULL`).all() as { model: string }[]) {
+    const p = priceFor(model);
+    if (!p) continue;
+    calls += Number(
+      db.prepare(`UPDATE usage SET cost_usd = (input * ? + output * ? + cache_read * ? + cache_write_5m * ? + cache_write_1h * ?) / 1000000.0 WHERE model = ? AND cost_usd IS NULL`)
+        .run(p.input, p.output, p.cacheRead, p.cacheWrite5m, p.cacheWrite1h, model).changes,
+    );
+  }
+  let turns = 0;
+  const unpriced = db
+    .prepare(
+      `SELECT e.seq, e.json FROM events e JOIN sessions s ON s.id = e.session_id
+       WHERE s.agent IS NOT NULL AND s.agent != 'claude' AND e.type = 'result' AND json_extract(e.json, '$.total_cost_usd') IS NULL`,
+    )
+    .all() as { seq: number; json: string }[];
+  for (const row of unpriced) {
+    let line: Record<string, unknown>;
+    try {
+      line = JSON.parse(row.json) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const usage = (line.usage ?? {}) as Record<string, unknown>;
+    const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const tokens = { input: n(usage.input_tokens), output: n(usage.output_tokens), cacheRead: n(usage.cache_read_input_tokens), cacheWrite5m: n(usage.cache_creation_input_tokens), cacheWrite1h: 0 };
+    const model = Object.keys((line.modelUsage ?? {}) as object)[0];
+    const cost = model && tokens.input + tokens.output + tokens.cacheRead > 0 ? costOf(model, tokens) : null;
+    if (cost === null) continue;
+    turns += Number(db.prepare(`UPDATE events SET json = json_set(json, '$.total_cost_usd', ?) WHERE seq = ?`).run(cost, row.seq).changes);
+  }
+  return { calls, turns };
+}
+
 export class UsageLedger extends EventEmitter<LedgerEvents> {
   private watcher: fs.FSWatcher | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -141,6 +184,12 @@ export class UsageLedger extends EventEmitter<LedgerEvents> {
 
   /** The first scan, then the folder watched and a slow sweep in case the watch misses one. */
   start(): void {
+    try {
+      const { calls, turns } = reprice(this.store.db);
+      if (calls + turns > 0) console.log(`usage: priced ${calls} calls and ${turns} turns kept before their model had a price`);
+    } catch (err) {
+      console.error("usage: couldn't price what was kept without one:", err);
+    }
     void this.scan().then((rows) => console.log(`usage: ledger up to date (${rows} new rows from ${this.root})`));
     try {
       this.watcher = fs.watch(this.root, { recursive: true }, () => this.schedule());

@@ -2,8 +2,83 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { SCHEMA_VERSION, Store } from "../src/db.js";
+
+test("older sessions page without gaps across resumes and archives, with all live rows in the first paint", () => {
+  const db = new Store(":memory:");
+  try {
+    for (let index = 0; index < 417; index++) {
+      db.insertSession({ id: String(index), title: "history", cwd: "/app", model: null, permission_mode: "default",
+        status: index === 0 ? "waiting" : index === 1 ? "running" : "idle", created_at: new Date(index * 1000).toISOString() });
+      if (index > 10) db.setArchived(String(index), true);
+    }
+    db.setContinueAt(["2"], "2030-01-01T00:00:00.000Z");
+    const initial = db.listSessions();
+    assert.equal(initial.length, 105);
+    assert.deepEqual(initial.filter(row => !row.archived_at).map(row => row.id), ["10", "9", "2", "1", "0"]);
+    const first = db.sessionHistory();
+    assert.equal(first.sessions.length, 200);
+    assert.ok(first.next);
+    db.updateSession("11", { status: "running" });
+    db.setArchived("14", false);
+    const second = db.sessionHistory(first.next);
+    assert.equal(second.sessions.length, 200);
+    assert.ok(second.next);
+    const last = db.sessionHistory(second.next);
+    assert.equal(last.next, null);
+    assert.equal(last.sessions.length, 17);
+    assert.equal(last.sessions.find(row => row.id === "11")?.status, "running");
+    assert.equal(last.sessions.find(row => row.id === "14")?.archived_at, null);
+    const all = [first, second, last].flatMap(page => page.sessions);
+    assert.equal(new Set(all.map(row => row.id)).size, 417);
+    assert.ok(all.every(row => !("cursor" in row)));
+  } finally { db.close(); }
+});
+
+test("an API 6 queue upgrades without losing branches, review decisions or continue timers", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vm-board-upgrade-"));
+  const file = path.join(dir, "sessions.sqlite");
+  const created_at = "2026-12-12T12:00:00.000Z";
+  const deadline = "2026-12-14T12:00:00.000Z";
+  let store = new Store(file);
+  try {
+    store.insertSession({ id: "a", title: "work", cwd: "/work", model: null, permission_mode: "default", status: "idle", created_at });
+    store.setContinueAt(["a"], deadline);
+    for (const id of ["queued", "reviewed"]) {
+      store.insertTask({ id, title: id, cwd: "/work", agent: "codex", permission: "ask", prompt: "task", created_at });
+    }
+    store.updateTask("reviewed", { status: "review", branch: "vm/work", worktree: "/branch", session_id: "a",
+      reviewer: "claude", review_session_id: "b", verdict: "Ready" });
+    store.db.exec(`
+      DROP INDEX tasks_team;
+      DROP INDEX tasks_owner;
+      DROP INDEX tasks_reviewer;
+      ALTER TABLE tasks DROP COLUMN team_id;
+      ALTER TABLE tasks DROP COLUMN team_mode;
+      ALTER TABLE tasks DROP COLUMN model;
+      ALTER TABLE tasks DROP COLUMN effort;
+      PRAGMA user_version = 6;
+    `);
+    store.close();
+    store = new Store(file);
+    assert.ok(fs.existsSync(`${file}.before-v${SCHEMA_VERSION}`));
+    assert.equal(store.getSession("a")?.continue_at, deadline);
+    assert.equal(store.taskForSession("b")?.verdict, "Ready");
+    assert.equal(store.taskForSession("a")?.branch, "vm/work");
+    assert.equal(store.getTask("queued")?.status, "queued");
+    assert.ok(store.listTasks().every((t) => t.team_id === null && t.team_mode === null && t.effort === null && t.model === null));
+    store.updateTask("queued", { team_id: "pair", team_mode: "compare", model: "gpt-6.3-astra", effort: "persistent" });
+    store.close();
+    store = new Store(file);
+    assert.equal(store.teamTasks("pair")[0]?.effort, "persistent");
+    assert.equal(store.listTasks().length, 2);
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("db: the schema is versioned, a copy is kept before a migration, and the file is owner-only", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vm-db-"));
@@ -45,6 +120,41 @@ test("db: a session archives and comes back without moving in the list", () => {
   assert.deepEqual(s.listSessions().map((r) => r.id), ["b", "a"]);
   assert.equal(s.setArchived("a", false)?.archived_at, null);
   s.close();
+});
+
+test("db: if the upgrade copy fails the previous backup and the working database survive", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vm-upgrade-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "vibemachine.sqlite");
+  const original = new Store(file);
+  original.insertSession({ id: "saved", title: "Saved before upgrade", cwd: dir, model: null,
+    permission_mode: "default", status: "idle", created_at: new Date().toISOString() });
+  original.close();
+  const old = file + ".before-v" + SCHEMA_VERSION;
+  const manual = old + "-personal";
+  const next = SCHEMA_VERSION + 1;
+  fs.copyFileSync(file, old);
+  fs.copyFileSync(file, manual);
+  const saved = fs.readFileSync(old);
+  const rename = t.mock.method(fs, "renameSync", () => { throw new Error("injected save failure"); });
+  assert.throws(() => new Store(file, next), /injected save failure/);
+  rename.mock.restore();
+  assert.deepEqual(fs.readFileSync(old), saved);
+  assert.deepEqual(fs.readFileSync(manual), saved);
+  assert.ok(!fs.existsSync(file + ".before-v" + next));
+  assert.ok(!fs.readdirSync(dir).some(f => f.startsWith(".vm-backup-")));
+  const db = new DatabaseSync(file, { readOnly: true });
+  assert.equal(db.prepare("PRAGMA user_version").get()!.user_version, SCHEMA_VERSION);
+  db.close();
+  const upgraded = new Store(file, next);
+  assert.equal(upgraded.getSession("saved")?.title, "Saved before upgrade");
+  upgraded.close();
+  assert.ok(!fs.existsSync(old));
+  assert.deepEqual(fs.readFileSync(manual), saved);
+  const backup = new DatabaseSync(file + ".before-v" + next, { readOnly: true });
+  assert.equal(backup.prepare("PRAGMA quick_check").get()!.quick_check, "ok");
+  assert.equal(backup.prepare("PRAGMA user_version").get()!.user_version, SCHEMA_VERSION);
+  backup.close();
 });
 
 test("db: a write waits for another connection instead of failing at once", () => {

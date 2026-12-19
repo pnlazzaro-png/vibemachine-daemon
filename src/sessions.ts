@@ -13,13 +13,14 @@ import { antigravityLimits, applyTurnLine, limitsLine, type CodexLimits } from "
 import { promptContent, publicAttachment, rewriteEcho, saveAttachments, type AttachmentInput, type FramesById, type PublicAttachment } from "./attachments.js";
 import { frameSheets, isVideo } from "./video.js";
 import { config, toolPath } from "./config.js";
-import type { EventRow, SessionRow, SessionStatus, Store } from "./db.js";
+import type { AttachmentRow, EventRow, SessionRow, SessionStatus, Store } from "./db.js";
 import { commitsSince, gitHead, type PipelineLine } from "./pipeline.js";
 import type { ActivityEvent, Notification } from "./notifier.js";
 import { isImagePath, PreviewWatcher, type XcodebuildOutcome } from "./preview.js";
 import { previewSummary, projectConfig } from "./project.js";
+import { sessionFolderAllowed } from "./projects.js";
 import { clock, fastestShipBefore } from "./stats.js";
-import { askBody, askQuestion, redactSecrets, sessionMeter, sessionNow, stageForPipeline, TurnActivityPacer, TurnTracker, type SessionNow, type StageName } from "./turnactivity.js";
+import { askBody, askQuestion, redactSecrets, sessionMeter, weekMeter, sessionNow, stageForPipeline, TurnActivityPacer, TurnTracker, type SessionNow, type StageName } from "./turnactivity.js";
 import { stopUploads } from "./uploads.js";
 import * as simLease from "./simlease.js";
 import { KeepAwake } from "./keepawake.js";
@@ -34,7 +35,7 @@ export interface SessionManagerEvents {
   notify: [Notification];
   /** The turn's Live Activity: start, update, end. */
   activity: [ActivityEvent];
-  /** A new five-hour reading, from any session: the phone's gauge follows the account, not one session. */
+  /** A new usage reading, from any session: the phone's gauge follows the account, not one session. */
   meter: [NonNullable<ReturnType<typeof sessionMeter>>];
 }
 
@@ -52,8 +53,9 @@ interface Live {
   /** The last look for new commits, so the next waits for it. */
   commitWatch: Promise<void>;
   idleTimer: NodeJS.Timeout | null;
-  /** A prompt sent while the process was starting, if any. */
   inTurn: boolean;
+  /** The result arrived but a preview or commit scan is still finishing. */
+  finishing: boolean;
   /** 1-based count of the turn in flight (or the last one). */
   turn: number;
   preview: PreviewWatcher;
@@ -95,7 +97,16 @@ export type SessionInfo = SessionRow & {
   /** How full its context window stood when its last turn ended (2026-11-11): tokens, and the window; null before its first reply. */
   context_tokens: number | null;
   context_window: number | null;
+  /** Pending follow-ups held here for agents that speak ACP. */
+  queued_prompts?: number;
+  /** A kept or discarded task leaves a transcript, but no checkout for more prompts. */
+  checkout_closed?: boolean;
 };
+
+interface FollowUp {
+  text: string;
+  files: AttachmentRow[];
+}
 
 export interface NewSessionInput {
   cwd: string;
@@ -107,6 +118,8 @@ export interface NewSessionInput {
   attachments?: AttachmentInput[];
   /** Who runs it: Claude Code unless it says another (`codex`, `antigravity`). */
   agent?: Agent;
+  /** The project a queued task's session belongs to, when `cwd` is a worktree of it (queue.ts). */
+  origin?: string;
 }
 
 /** The agents a session can be run by. */
@@ -138,12 +151,19 @@ export class BadRequestError extends Error {}
 
 export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private readonly live = new Map<string, Live>();
-  /** The account's newest five-hour reading, from any session: read once from the store, then kept as lines arrive. */
+  private closing = false;
+  private readonly pendingLines = new Set<Promise<void>>();
+  /** The account's newest usage reading, from any session: read once from the store, then kept as lines arrive. */
   private meter: ReturnType<typeof sessionMeter> | undefined;
   /** Another agent's plan (Codex's, Antigravity's), each kept apart: the same reading for a session of its own. */
   private readonly otherMeters = new Map<string, ReturnType<typeof sessionMeter>>();
+  /** The newest weekly reading of each agent's plan ("claude" for Claude's), read from the store once. */
+  private readonly weeks = new Map<string, ReturnType<typeof weekMeter>>();
   /** What each last said of its limits, so a repeat isn't stored again. */
   private readonly otherLimits = new Map<string, string>();
+  /** Asked before a permission prompt goes to the phone: true answers it Allow here and now, and
+   *  nobody is called. The queue sets it, for a task whose agent may run tests and git unasked. */
+  autoAllow: ((sessionId: string, req: PermissionRequest) => boolean) | null = null;
 
   constructor(
     private readonly store: Store,
@@ -160,7 +180,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const closed = this.closeOpenPrompts(s.id);
       if (live) {
         this.append(s.id, { type: "host", subtype: "turn_ended", reason: "daemon_restart", ts: new Date().toISOString() });
-        this.setStatus(s.id, "idle");
+        // A partial task must never be handed to a reviewer after a restart.
+        this.setStatus(s.id, s.origin ? "failed" : "idle");
       } else if (closed) {
         console.log(`[${s.id.slice(0, 8)}] closed ${closed} prompt(s) left open in its history`);
       }
@@ -186,6 +207,14 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return this.store.listSessions().map((row) => this.decorate(row));
   }
 
+  /** No event scans, filesystem access or capture lookups for offscreen history. The
+   * phone asks for a full row only when it selects one of these older sessions. */
+  history(before?: number) {
+    const page = this.store.sessionHistory(before);
+    return { next: page.next, sessions: page.sessions.map(row =>
+      this.checkoutClosed(row) ? { ...row, checkout_closed: true } : row) };
+  }
+
   get(id: string): SessionInfo | undefined {
     const row = this.store.getSession(id);
     return row ? this.decorate(row) : undefined;
@@ -200,12 +229,11 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   async create(input: NewSessionInput): Promise<SessionRow> {
+    if (this.closing) throw new RefusedError("The daemon is shutting down.");
     const cwd = input.cwd;
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new BadRequestError(`cwd is not a directory: ${cwd}`);
-    // The picker lists repos under PROJECTS_DIR; a request naming any other folder is refused, not obeyed.
-    const root = fs.realpathSync(config.projectsDir);
-    const real = fs.realpathSync(cwd);
-    if (real !== root && !real.startsWith(root + path.sep)) throw new BadRequestError(`cwd must be a folder under PROJECTS_DIR (${config.projectsDir}): ${cwd}`);
+    // The picker lists the repos under PROJECTS_DIR and the Mac's own folder; a request naming any other folder is refused, not obeyed.
+    if (!sessionFolderAllowed(cwd)) throw new BadRequestError(`cwd must be a folder under PROJECTS_DIR (${config.projectsDir}): ${cwd}`);
     const id = randomUUID();
     const title = input.title?.trim() || titleFrom(input.prompt) || input.attachments?.[0]?.name || "Untitled";
     const row = this.store.insertSession({
@@ -215,25 +243,106 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       // DEFAULT_MODEL is one of Claude's: another agent is left to its own.
       model: input.model ?? (acpAgent(input.agent) ? null : config.defaultModel || null),
       agent: acpAgent(input.agent)?.id ?? null,
+      origin: input.origin ?? null,
       effort: input.effort ?? null,
       permission_mode: input.permissionMode ?? config.defaultPermissionMode,
       status: "starting",
       created_at: new Date().toISOString(),
     });
     this.emit("session", this.decorate(row));
-    await this.spawn(row, false);
-    await this.prompt(id, input.prompt, input.attachments);
+    try {
+      await this.spawn(row, false);
+      await this.prompt(id, input.prompt, input.attachments);
+    } catch (error) {
+      const live = this.live.get(id);
+      if (live) {
+        this.setInTurn(live, false);
+        live.proc.end();
+      }
+      this.setStatus(id, "failed");
+      throw error;
+    }
     return this.store.getSession(id)!;
   }
 
+  private sending = new Set<string>();
+  // ACP permits one session/prompt at a time per thread. Never send a second one over an
+  // outstanding approval, or let the first result hand the checkout prematurely to a reviewer.
+  private readonly followUps = new Map<string, FollowUp[]>();
+  checkTaskPrompt: ((id: string) => void) | null = null;
+
+  busy(id: string): boolean {
+    const row = this.store.getSession(id);
+    return this.sending.has(id) || this.live.get(id)?.inTurn === true || (!!row && ["starting", "running", "waiting"].includes(row.status));
+  }
+
+  private canContinue(row: SessionRow): boolean {
+    return !row.archived_at && ["idle", "failed", "ended"].includes(row.status)
+      && !this.sending.has(row.id) && !this.live.get(row.id)?.inTurn && !this.checkoutClosed(row);
+  }
+
+  private checkoutClosed(row: SessionRow): boolean {
+    if (!row.origin) return false;
+    const task = this.store.taskForSession(row.id);
+    return task?.status === "done" || task?.status === "discarded";
+  }
+
+  scheduleContinue(turns: Record<string, unknown>, at: number | null): SessionInfo[] {
+    const ids = Object.keys(turns);
+    if (!ids.length || ids.length > 100) throw new BadRequestError("Select 1 to 100 sessions.");
+    if (at !== null && (!Number.isSafeInteger(at) || at <= Date.now() || at > 253402300799999))
+      throw new BadRequestError("Choose a future time.");
+    for (const id of ids) {
+      const row = this.store.getSession(id);
+      if (!row || row.turns !== turns[id] || !this.canContinue(row))
+        throw new RefusedError("A selected session changed. Check your selection and try again.");
+    }
+    this.store.setContinueAt(ids, at === null ? null : new Date(at).toISOString());
+    return ids.map(id => {
+      const session = this.get(id)!;
+      this.emit("session", session);
+      return session;
+    });
+  }
+
+  async runContinuations(now = new Date()): Promise<void> {
+    await Promise.all(this.store.dueContinuations(now.toISOString()).map(async row => {
+      // Consume before any await so another tick or a restart cannot send twice.
+      this.store.setContinueAt([row.id], null);
+      this.emit("session", this.get(row.id)!);
+      if (!this.canContinue(row)) return;
+      try {
+        await this.prompt(row.id, "continue");
+      } catch (error) {
+        console.error("Scheduled continue failed", row.id, error);
+        this.append(row.id, { type: "host", subtype: "notice", text: "Scheduled continue failed. Check the session and try again.", ts: new Date().toISOString() });
+      }
+    }));
+  }
+
   async prompt(id: string, text: string, attachments: AttachmentInput[] = []): Promise<void> {
+    if (this.sending.has(id)) throw new RefusedError("A prompt is already being sent. Try again shortly.");
+    this.sending.add(id);
+    try {
+      await this.sendPrompt(id, text, attachments);
+    } finally {
+      this.sending.delete(id);
+    }
+  }
+
+  private async sendPrompt(id: string, text: string, attachments: AttachmentInput[], queued?: FollowUp): Promise<void> {
+    if (this.closing) throw new RefusedError("The daemon is shutting down.");
     let row = this.store.getSession(id);
     if (!row) throw new Error("no such session");
+    if (row.origin) this.checkTaskPrompt?.(id);
     // A folder moved or deleted since: said as that, before a child is started in it (the spawn
     // failed as "couldn't run claude … install Claude Code", and the Mac was kept awake for a
     // turn that never ran), and before an archived session is put back in the list for nothing.
-    const running = this.live.get(id);
-    if ((!running || running.proc.exited) && !fs.existsSync(row.cwd)) throw new BadRequestError(`this session's folder is gone: ${row.cwd}`);
+    if (!fs.existsSync(row.cwd)) throw new BadRequestError(`this session's folder is gone: ${row.cwd}`);
+    if (row.continue_at) {
+      this.store.setContinueAt([id], null);
+      this.emit("session", this.get(id)!);
+    }
     // Another turn for an archived session (from `vm say`, say) puts it back in the list.
     if (row.archived_at) row = this.store.setArchived(id, false)!;
     let live = this.live.get(id);
@@ -246,8 +355,23 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (!live || live.proc.exited) {
       live = await this.spawn(row, true);
     }
+    const interruptedAt = live.lastInterruptAt;
+    if (!queued && live.proc instanceof CodexSession && (live.inTurn || live.finishing)) {
+      if (live.interruptWatchdog) throw new RefusedError("This turn is stopping. Send your follow-up once it stops.");
+      const pending = this.followUps.get(id) ?? [];
+      const turn = row.turns + 1 + pending.length + (live.inTurn ? 1 : 0);
+      const files = saveAttachments(this.store, id, turn, attachments).map(({ row }) => row);
+      pending.push({ text, files });
+      this.followUps.set(id, pending);
+      this.append(id, { type: "host", subtype: "queued", text, attachments: files.map(publicAttachment), ts: new Date().toISOString() });
+      if (live.inTurn) this.stopUploadIfRequested(id, row, live);
+      this.emit("session", this.get(id)!);
+      return;
+    }
     const turn = row.turns + 1;
-    const saved = saveAttachments(this.store, id, turn, attachments);
+    // Keep file references between turns, not large base64 uploads.
+    const saved = queued ? queued.files.map((row) => ({ row, bytes: fs.readFileSync(row.path) }))
+      : saveAttachments(this.store, id, turn, attachments);
     // A video's frames are laid out on sheets before the prompt goes (a few seconds for a minute of it).
     const frames: FramesById = new Map();
     for (const { row } of saved) if (isVideo(row.media_type)) frames.set(row.id, await frameSheets(row.path));
@@ -255,14 +379,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       // Sent while a turn runs: the CLI holds it and echoes it only when its turn comes, so the
       // phone hears now that it is queued and can show it waiting.
       this.append(id, { type: "host", subtype: "queued", text, attachments: saved.map((s) => publicAttachment(s.row)), ts: new Date().toISOString() });
-      // A TestFlight upload under way stops, where the project asks for that (`.vibemachine.json`,
-      // `"release": { "stop_on_prompt": true }`): the queued change ships with this one, in one build.
-      // Only there: anyone's repo may have a `testflight.sh` of its own, with no trap to tidy up.
-      if (projectConfig(row.cwd).stopUploadsOnPrompt) {
-        void stopUploads(live.proc.pid)
-          .then((n) => { if (n > 0) console.log(`[${id.slice(0, 8)}] a prompt was queued: stopped the TestFlight upload (${n} processes)`); })
-          .catch((err: unknown) => console.error(`[${id.slice(0, 8)}] stopping the upload failed:`, err));
-      }
+      this.stopUploadIfRequested(id, row, live);
     }
     live.echo = saved.length > 0 ? { text, attachments: saved.map((s) => publicAttachment(s.row)) } : null;
     // Sent mid-turn, the prompt joins the running turn: its commits so far still count.
@@ -273,9 +390,57 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     live.promptAt = new Date().toISOString();
     await live.preview.startTurn(live.turn, { shootBefore: true });
     this.clearIdle(live);
+    if (this.closing || live.proc.exited || this.live.get(id) !== live || interruptedAt !== live.lastInterruptAt) {
+      if (fresh) this.setInTurn(live, false);
+      throw new RefusedError("The session stopped before the prompt was sent.");
+    }
+    if (queued && this.followUps.get(id)?.[0] !== queued) throw new RefusedError("Follow-up cancelled.");
     live.proc.prompt(promptContent(text, saved, frames));
+    if (queued) {
+      const pending = this.followUps.get(id)!;
+      pending.shift();
+      if (!pending.length) this.followUps.delete(id);
+    }
     this.setStatus(id, "running");
     if (fresh) this.startActivity(id, live, row, turn, text);
+  }
+
+  /** Only projects that explicitly opt in have an upload script safe to stop and retry. */
+  private stopUploadIfRequested(id: string, row: SessionRow, live: Live): void {
+    if (!projectConfig(row.cwd).stopUploadsOnPrompt) return;
+    void stopUploads(live.proc.pid)
+      .then((n) => { if (n > 0) console.log(`[${id.slice(0, 8)}] a prompt was queued: stopped the TestFlight upload (${n} processes)`); })
+      .catch((err: unknown) => console.error(`[${id.slice(0, 8)}] stopping the upload failed:`, err));
+  }
+
+  private clearFollowUps(id: string): void {
+    if (!this.followUps.delete(id)) return;
+    this.append(id, { type: "host", subtype: "queue_cleared", ts: new Date().toISOString() });
+    this.emit("session", this.get(id)!);
+  }
+
+  /** A queued prompt becomes its own turn, with its own activity and preview. A settings
+   * change is applied at this boundary, exactly as for a follow-up sent while idle. */
+  private async runFollowUp(id: string, live: Live, next: FollowUp): Promise<void> {
+    this.sending.add(id);
+    try {
+      if (live.restartAfterTurn) await this.retire(live);
+      if (this.followUps.get(id)?.[0] !== next) {
+        this.setStatus(id, this.store.getSession(id)?.origin ? "failed" : "idle");
+        return;
+      }
+      await this.sendPrompt(id, next.text, [], next);
+    } catch (error) {
+      this.clearFollowUps(id);
+      const current = this.live.get(id);
+      if (current) this.setInTurn(current, false);
+      const why = error instanceof Error ? redactSecrets(error.message) : "Check the connection to the agent.";
+      this.append(id, { type: "host", subtype: "notice", text: `Couldn’t send the follow-up. ${why}`, ts: new Date().toISOString() });
+      this.setStatus(id, "failed");
+      if (current) this.armIdle(id, current);
+    } finally {
+      this.sending.delete(id);
+    }
   }
 
   /** A new turn: its Live Activity, started by push, then moved along as its lines arrive. */
@@ -325,6 +490,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (sessionId) this.append(sessionId, { ...line, session_id: sessionId, uuid: randomUUID() });
     else if (meter) {
       this.otherMeters.set(agent, meter);
+      const week = weekMeter(line);
+      if (week) this.weeks.set(agent, week);
       this.emit("meter", meter);
     }
   }
@@ -342,7 +509,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     }
   }
 
-  /** The newest five-hour reading the daemon has seen in any session: Claude's plan, or another agent's own for `agent`. */
+  /** The newest usage reading the daemon has seen in any session: Claude's plan, or another agent's own for `agent`. */
   latestMeter(agent?: string | null): ReturnType<typeof sessionMeter> {
     const read = (row: EventRow | undefined) => {
       try {
@@ -360,10 +527,28 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return this.meter;
   }
 
+  /** The newest weekly reading of an agent's plan, or null where it reports none (or none has been seen). */
+  latestWeek(agent?: string | null): ReturnType<typeof weekMeter> {
+    const id = acpAgent(agent)?.id ?? "claude";
+    if (!this.weeks.has(id)) {
+      let read: ReturnType<typeof weekMeter> = null;
+      try {
+        const row = this.store.lastLimitsOf(id);
+        read = row ? weekMeter(JSON.parse(row.json) as Record<string, unknown>) : null;
+      } catch {
+        read = null;
+      }
+      this.weeks.set(id, read);
+    }
+    return this.weeks.get(id) ?? null;
+  }
+
   /** Each line the stream gets, read for the activity; the turn's end ends it. */
   private feedActivity(id: string, line: Record<string, unknown>): void {
     const meter = sessionMeter(line);
     if (meter) {
+      const week = weekMeter(line);
+      if (week) this.weeks.set(meter.agent ?? "claude", week);
       if (meter.agent) this.otherMeters.set(meter.agent, meter);
       else this.meter = meter;
       this.emit("meter", meter);
@@ -417,12 +602,15 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (opts.effort !== undefined && opts.effort !== row.effort) patch.effort = opts.effort;
     if (opts.permissionMode !== undefined && opts.permissionMode !== row.permission_mode) patch.permission_mode = opts.permissionMode;
     if (Object.keys(patch).length === 0) return this.decorate(row);
-    const live = this.live.get(id);
-    if (live && !live.proc.exited && patch.model) {
+    // An effort change closes stdin before the child exits. Save subsequent
+    // choices for the next process. sendPrompt rereads the row after retirement.
+    const current = this.live.get(id);
+    const live = current && !current.retiring && !current.proc.exited ? current : undefined;
+    if (live && patch.model) {
       // Before the row changes, so a refused model leaves the session as it was.
       await live.proc.setModel(patch.model);
     }
-    if (live && !live.proc.exited && patch.permission_mode) {
+    if (live && patch.permission_mode) {
       // Takes effect in the live child at once; the row makes the next spawn match. A refusal
       // throws before the row changes, so the phone never shows a mode the CLI isn't in.
       await live.proc.setPermissionMode(patch.permission_mode);
@@ -433,7 +621,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       // "Never ask" also covers what was already asked: the prompts the CLI raised before the switch.
       for (const requestId of [...live.proc.pending.keys()]) this.answer(id, requestId, { behavior: "allow" });
     }
-    if (live && !live.proc.exited && patch.effort !== undefined) {
+    if (live && !live.proc.exited && (patch.effort !== undefined || patch.model === null)) {
       if (live.inTurn) live.restartAfterTurn = true;
       else void this.retire(live);
     }
@@ -490,6 +678,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     const now = Date.now();
     if (now - live.lastInterruptAt < SessionManager.INTERRUPT_DEBOUNCE_MS) return true;
     live.lastInterruptAt = now;
+    this.clearFollowUps(id);
     this.append(id, { type: "host", subtype: "interrupt", ts: new Date().toISOString() });
     // The CLI abandons a permission prompt it is waiting on, and never answers it: close the cards now.
     this.dropPending(id, live, "interrupted");
@@ -547,6 +736,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   private async endTurnWithoutResult(id: string, live: Live): Promise<void> {
+    this.clearFollowUps(id);
     this.setInTurn(live, false);
     this.dropPending(id, live, "interrupted");
     this.append(id, { type: "host", subtype: "turn_ended", reason: "interrupted", ts: new Date().toISOString() });
@@ -555,7 +745,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     await this.recordCommits(id, live);
     await this.giveBackSimulator(live);
     await live.preview.endTurn(null);
-    this.setStatus(id, "idle");
+    if (live.inTurn || (this.live.has(id) && this.live.get(id) !== live)) return;
+    this.setStatus(id, row?.origin ? "failed" : "idle");
     if (live.restartAfterTurn) {
       live.restartAfterTurn = false;
       void this.retire(live);
@@ -577,7 +768,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   archive(id: string, archived: boolean): SessionInfo {
     const row = this.store.getSession(id);
     if (!row) throw new Error("no such session");
-    if (archived && (row.status === "starting" || row.status === "running" || row.status === "waiting")) throw new RefusedError("the session is in a turn; archive it once the turn ends");
+    if (archived && (this.sending.has(id) || row.status === "starting" || row.status === "running" || row.status === "waiting")) throw new RefusedError("the session is in a turn; archive it once the turn ends");
     const updated = this.decorate(this.store.setArchived(id, archived)!);
     this.emit("session", updated);
     return updated;
@@ -587,20 +778,24 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   stop(id: string): boolean {
     const live = this.live.get(id);
     if (!live) return false;
+    this.clearFollowUps(id);
     this.clearIdle(live);
-    live.proc.end();
+    void this.retire(live);
     return true;
   }
 
-  shutdown(): void {
-    for (const live of this.live.values()) {
-      this.clearIdle(live);
-      live.proc.end();
-    }
+  async shutdown(): Promise<void> {
+    this.closing = true;
+    // Exit handlers append a final event. Keep the database open until they have run.
+    for (const id of this.followUps.keys()) this.clearFollowUps(id);
+    const children = [...this.live.values()].map((live) => this.retire(live));
     this.keepAwake.stop();
+    await Promise.all(children);
+    await Promise.allSettled(this.pendingLines);
   }
 
   private async spawn(row: SessionRow, resume: boolean): Promise<Live> {
+    if (this.closing) throw new RefusedError("The daemon is shutting down.");
     const other = acpAgent(row.agent);
     const proc = other
       ? new CodexSession({
@@ -630,6 +825,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       commitWatch: Promise.resolve(),
       idleTimer: null,
       inTurn: false,
+      finishing: false,
       turn: row.turns,
       preview: new PreviewWatcher(this.store, row.id, row.cwd, (line) => this.append(row.id, line)),
       toolCommands: new Map(),
@@ -660,8 +856,20 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         console.error(`[${row.id.slice(0, 8)}] ${what} failed:`, err);
       }
     };
-    proc.on("line", (line) => void this.onLine(row.id, live, line).catch((err: unknown) => console.error(`[${row.id.slice(0, 8)}] a line failed:`, err)));
+    proc.on("line", (line) => {
+      const work = this.onLine(row.id, live, line).catch((err: unknown) => {
+        console.error(`[${row.id.slice(0, 8)}] a line failed:`, err);
+        if (line.type === "result" && live.finishing && !live.inTurn) {
+          live.finishing = false;
+          this.clearFollowUps(row.id);
+          this.setStatus(row.id, "failed");
+        }
+      });
+      this.pendingLines.add(work);
+      void work.finally(() => this.pendingLines.delete(work));
+    });
     proc.on("permission", (req) => guarded("a permission prompt", () => {
+      if (this.autoAllow?.(row.id, req) && this.answer(row.id, req.request_id, { behavior: "allow" })) return;
       this.setStatus(row.id, "waiting");
       const current = this.store.getSession(row.id);
       // A question is answered in the app: no request on the push, so it has no Allow or Deny.
@@ -704,10 +912,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           });
         }
       }
-      if (this.live.get(row.id) === live) this.live.delete(row.id);
-      if (!current) return;
-      if (midTurn && code !== 0) this.setStatus(row.id, "failed");
-      else if (current.status !== "ended") this.setStatus(row.id, "idle");
+      if (this.live.get(row.id) !== live) return;
+      this.live.delete(row.id);
+      if (!live.retiring) this.clearFollowUps(row.id);
+      // A result can still be recording commits or finishing its preview. A later child exit
+      // has no outcome of its own and must not briefly mark a failed task ready for review.
+      if (!current || !midTurn) return;
+      this.setStatus(row.id, code !== 0 || current.origin ? "failed" : "idle");
     }));
     proc.start();
     return live;
@@ -789,6 +1000,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     } else if (line.type === "system" && line.subtype === "vcs_state_changed" && line.kind === "commit") {
       await this.recordCommits(id, live);
     } else if (line.type === "result") {
+      live.finishing = true;
       this.setInTurn(live, false);
       if (live.interruptWatchdog) {
         clearTimeout(live.interruptWatchdog);
@@ -804,7 +1016,18 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       const caption = captionFrom(this.store.getSession(id)?.summary ?? null, line);
       await this.giveBackSimulator(live);
       await live.preview.endTurn(caption);
-      this.setStatus(id, "idle");
+      live.finishing = false;
+      // If another prompt arrived while the preview was landing, it owns the session now.
+      if (live.inTurn || (this.live.has(id) && this.live.get(id) !== live)) return;
+      const stopped = line.terminal_reason === "aborted_streaming" || line.terminal_reason === "aborted_tools";
+      const failed = stopped ? !!row?.origin : line.is_error === true || (line.subtype !== undefined && line.subtype !== "success");
+      if (stopped || failed) this.clearFollowUps(id);
+      const next = this.followUps.get(id)?.[0];
+      if (next) {
+        await this.runFollowUp(id, live, next);
+        return;
+      }
+      this.setStatus(id, failed ? "failed" : "idle");
       if (live.restartAfterTurn) {
         live.restartAfterTurn = false;
         void this.retire(live);
@@ -858,7 +1081,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     live.idleTimer = setTimeout(() => {
       if (!live.inTurn && live.proc.pending.size === 0) {
         console.log(`[${id.slice(0, 8)}] idle for ${config.idleMinutes} min; stopping the child (resumes on next prompt)`);
-        live.proc.end();
+        void this.retire(live);
       }
     }, config.idleMinutes * 60_000);
     live.idleTimer.unref();
@@ -931,6 +1154,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return {
       ...row, preview: previewSummary(row.cwd), now: this.now(row.id), thumb: this.store.sessionThumb(row.id), trail: this.trail(row),
       context_tokens: context?.tokens ?? null, context_window: context?.window ?? null,
+      ...(this.followUps.has(row.id) ? { queued_prompts: this.followUps.get(row.id)!.length } : {}),
+      ...(this.checkoutClosed(row) ? { checkout_closed: true } : {}),
     };
   }
 
