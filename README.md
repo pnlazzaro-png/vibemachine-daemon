@@ -66,10 +66,17 @@ setup --wifi` asks for that outright.
 ```bash
 vibemachine doctor      # checks everything the phone needs; each ✗ comes with a fix
 vibemachine pair        # a fresh pairing code, if the first one expired
-vibemachine update      # the newest release; restarts once no turn is running (--now: at once)
+vibemachine update      # check npm for a newer release and restart when idle
 vibemachine uninstall   # removes the LaunchAgent; --purge removes the data too
 vibemachine help        # every command, including sessions, stats and allow/deny from the terminal
 ```
+
+For [0.3.2](https://github.com/pnlazzaro-png/vibemachine-daemon/releases/tag/v0.3.2)
+specifically, you can also install the GitHub release with
+`npm install -g https://github.com/pnlazzaro-png/vibemachine-daemon/releases/download/v0.3.2/vibemachine-daemon-0.3.2.tgz`.
+On an existing npm installation, follow that command with
+`vibemachine restart --when-idle`. From 0.3.2, `vibemachine update` keeps
+the installed package if npm is still on an older version.
 
 ### From source
 
@@ -131,7 +138,15 @@ turns. The Stats page reads the usage figures in every
 Claude Code transcript on the Mac (`~/.claude/projects`) and Codex's session
 files (`~/.codex/sessions`), from the terminal, the desktop app and Vibe
 Machine alike, plus the turns this daemon runs through Gemini; those
-figures stay on the Mac and the phone.
+figures stay on the Mac and the phone. The daemon saves the last reported
+Codex plan windows and the time of that reading. It does not contact your
+provider to refresh them.
+
+Version 0.3.2 (API 9) builds a search index of retained Vibe Machine
+prompts and replies, including archived conversations, in the same local
+database. It builds in batches and resumes after a restart. On a compatible
+phone, search by keyword or put a phrase in double quotes to find it in order.
+Results can be incomplete while the first index is building.
 
 When upgrading from 0.2.0, the daemon makes an owner-only copy of the old
 database, `vibemachine.sqlite.before-v7`, before changing its structure.
@@ -195,7 +210,7 @@ before-and-after screenshots carry on.
 
 ## Team sessions and model settings
 
-The iPhone app requires API 7 or later for Team. Version 0.3.0 provides API 8. Pick a Git project with a commit,
+The iPhone app requires API 7 or later for Team. Pick a Git project with a commit,
 choose two signed-in agents and type one assignment. Both providers receive the
 task and can use your plan allowance. The lead takes your model and effort
 settings. The partner starts with its own defaults.
@@ -217,8 +232,10 @@ Your main checkout's uncommitted edits stay there. The daemon never
 merges or pushes a team branch. After a keep or discard, the session is read-only.
 
 The app lists the models and effort levels your Mac offers. For Codex, choose
-GPT-6.3 Astra and Persistent for a long task, or Ultra for delegation on models
-that support it. Gemini’s levels also vary by model. Some have no effort menu.
+GPT-6.3 Astra and Persistent for a long task if both appear in the Mac’s
+catalog. Persistent can consume substantially more usage. Choose it for an
+immediate session or Team lead. Queued work uses defaults. Gemini’s levels
+also vary by model. Some have no effort menu.
 If the Codex or Gemini adapter cannot confirm your chosen model or effort,
 the prompt stays unsent. Follow-ups sent during a Codex or Gemini turn wait
 on the Mac. Stopping the turn cancels them. They do not survive a daemon restart.

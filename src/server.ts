@@ -4,6 +4,7 @@
 //   POST /pair                             (no auth) {code, device_id, name, public_key}
 //   GET  /sessions
 //   GET  /sessions/history?before=         compact history, newest insertions first
+//   POST /sessions/search                  {query, scope: "all"|"prompts"|"responses"} → {matches, indexing}
 //   GET  /sessions/:id                     session + pending permission prompts
 //   GET  /sessions/:id/brief               {prompt, reply, tool}: bounded text for the selected session
 //   GET  /sessions/:id/events?since=&limit=
@@ -88,6 +89,7 @@ import { planUsage } from "./planusage.js";
 import { catalogFor } from "./catalog.js";
 import { execFile } from "node:child_process";
 import { sessionBrief } from "./brief.js";
+import { ConversationSearch } from "./search.js";
 import { ACP_AGENTS, acpAgent, acpCatalog, refreshOffer } from "./codex.js";
 import { trimForRelay } from "./trim.js";
 import type { UsageLedger } from "./usage.js";
@@ -101,8 +103,9 @@ const VERSION = packageVersion;
  *  5 (2026-12-11): a project's rules, a task's permission and reviewer (status `reviewing`, `verdict`), the report.
  *  6: one-shot continue timers (POST /sessions/continue, sessions.continue_at).
  *  7: paged history, session briefs, model-specific efforts, team runs and queued follow-ups.
- *  8 (2026-12-19): a team run may be `free` (no ask), as a task may. */
-export const API = 8;
+ *  8 (2026-12-19): a team run may be `free` (no ask), as a task may.
+ *  9: keyword and phrase search over prompts and replies. */
+export const API = 9;
 export const MIN_APP_API = 1;
 /** The `/sessions/:id/<action>` routes; any other action is a route this daemon doesn't know. */
 const SESSION_ACTIONS = new Set(["brief", "events", "prompt", "settings", "permission", "interrupt", "stop", "preview", "pipeline", "archive"]);
@@ -321,6 +324,7 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     ...Object.values(ACP_AGENTS).filter((a) => a.signedIn()).map((a) => a.id),
   ]);
   const pairing = new PairingGuard();
+  const search = new ConversationSearch(store);
 
   const server = http.createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
@@ -335,6 +339,9 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       }
     });
   });
+
+  search.schedule();
+  server.once("close", () => search.stop());
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -378,7 +385,7 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     // for it, so an unknown caller can't make the daemon buffer a prompt's worth of attachments.
     const pre = preauthenticate(store, req);
     if (!pre.ok) throw new HttpError(401, pre.reason ?? "unauthorized");
-    const body = await readBody(req);
+    const body = await readBody(req, url.pathname === "/sessions/search" ? 4096 : MAX_BODY_BYTES);
     const auth = authenticate(store, req, body);
     if (!auth.ok) throw new HttpError(401, auth.reason ?? "unauthorized");
 
@@ -389,6 +396,16 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       return sendJson(res, 200, { sessions: sessions.scheduleContinue(turns as Json, at) });
     }
     if (url.pathname === "/sessions" && method === "GET") return sendJson(res, 200, { sessions: sessions.list() });
+    if (url.pathname === "/sessions/search" && method === "POST") {
+      const json = parseJson(body);
+      const query = requireString(json, "query");
+      if (query.length > 512) throw new HttpError(400, "Search is limited to 512 characters.");
+      const { scope = "all" } = json;
+      if (scope !== "all" && scope !== "prompts" && scope !== "responses") throw new HttpError(400, "Invalid search scope.");
+      const result = await search.find(query, scope, () => res.destroyed);
+      if (!res.destroyed) sendJson(res, 200, result);
+      return;
+    }
     if (url.pathname === "/sessions/history" && method === "GET") {
       const value = url.searchParams.get("before");
       if (value !== null && (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))))
@@ -871,6 +888,7 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
   });
 
   sessions.on("event", (row) => {
+    if (row.type === "user" || row.type === "assistant") search.schedule();
     const payload = JSON.stringify(publicEvent(row));
     for (const [ws, sub] of subscriptions) if (sub.sessions.has(row.session_id) && ws.readyState === WebSocket.OPEN) ws.send(payload);
   });

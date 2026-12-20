@@ -483,6 +483,10 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   private agentLimits(agent: AcpAgent["id"], l: CodexLimits, sessionId?: string): void {
     const line = limitsLine(l, agent);
     const meter = sessionMeter(line);
+    if (agent === "codex") {
+      if (!meter || !this.store.rememberCodexLimits(l.at, line)) return;
+      this.weeks.set(agent, weekMeter(line));
+    }
     const had = this.otherLimits.get(agent);
     const said = JSON.stringify([l.fiveHour, l.sevenDay]);
     if (had === said) return;
@@ -511,7 +515,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
 
   /** The newest usage reading the daemon has seen in any session: Claude's plan, or another agent's own for `agent`. */
   latestMeter(agent?: string | null): ReturnType<typeof sessionMeter> {
-    const read = (row: EventRow | undefined) => {
+    const read = (row: Pick<EventRow, "json"> | undefined) => {
       try {
         return row ? sessionMeter(JSON.parse(row.json) as Record<string, unknown>) : null;
       } catch {

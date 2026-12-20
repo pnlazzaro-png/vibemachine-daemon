@@ -535,11 +535,35 @@ export class Store {
     return rows.map((r) => r.id).filter((id): id is string => typeof id === "string");
   }
 
-  /** The latest line of a type in any session: the account's newest rate-limit reading, say. */
-  /** The newest `rate_limit_event` of one plan: another agent's lines say whose (`"agent":"codex"`, codexusage.ts), Claude Code's say nothing. */
-  lastLimitsOf(agent: "claude" | "codex" | "antigravity"): EventRow | undefined {
+  /** Desktop and CLI readings don't belong to any phone session. Keep only the
+   * latest windows and observation time, with no thread, project or conversation. */
+  rememberCodexLimits(at: string, line: Record<string, unknown>): boolean {
+    const time = Date.parse(at);
+    if (!Number.isFinite(time) || time > Date.now() + 60_000) return false;
+    const last = this.lastLimitsOf("codex");
+    // The ledger can catch up on several files in any order. A real reset may
+    // have LOWER usage. Compare observation times, never percentages.
+    if (last && time < Date.parse(last.ts)) return false;
+    const ts = new Date(time).toISOString();
+    const json = JSON.stringify({ type: "rate_limit_event", agent: "codex", rate_limit_info: line.rate_limit_info });
+    if (last?.ts !== ts || last.json !== json) this.setSetting("plan.codex", JSON.stringify({ ts, json }));
+    return true;
+  }
+
+  /** Plan usage, the open session and Autopilot must all read the same windows.
+   * Older installations have only the events in phone sessions. */
+  lastLimitsOf(agent: "claude" | "codex" | "antigravity"): Pick<EventRow, "ts" | "json"> | undefined {
+    if (agent === "codex") {
+      const saved = this.getSetting("plan.codex");
+      if (saved) {
+        try {
+          const row = JSON.parse(saved) as { ts: string; json: string };
+          if (Number.isFinite(Date.parse(row.ts)) && JSON.parse(row.json).agent === agent) return row;
+        } catch { /* Fall through to the last session event. */ }
+      }
+    }
     const where = agent === "claude" ? `json NOT LIKE '%"agent":"codex"%' AND json NOT LIKE '%"agent":"antigravity"%'` : `json LIKE '%"agent":"${agent}"%'`;
-    return this.db.prepare(`SELECT * FROM events WHERE type = 'rate_limit_event' AND ${where} ORDER BY ts DESC LIMIT 1`).get() as EventRow | undefined;
+    return this.db.prepare(`SELECT ts, json FROM events WHERE type = 'rate_limit_event' AND ${where} ORDER BY ts DESC, seq DESC LIMIT 1`).get() as Pick<EventRow, "ts" | "json"> | undefined;
   }
 
   lastEventOfTypeAnywhere(type: string): EventRow | undefined {

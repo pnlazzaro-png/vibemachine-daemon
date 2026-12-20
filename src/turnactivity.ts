@@ -70,17 +70,19 @@ export function redactSecrets(text: string): string {
     .replace(/(authorization\s*[:=]\s*)(?:(bearer|basic|token)\s+)?[^\s"']+/gi, (_m, head: string, kind?: string) => `${head}${kind ? `${kind} ` : ""}${hidden}`)
     // Other credential headers: X-Api-Key: abc, Api-Key: abc, Cookie: abc.
     .replace(/((?:x-)?(?:api[-_]?key|auth[-_]?token|access[-_]?token|cookie)\s*:\s*)[^\s"']+/gi, `$1${hidden}`)
-    // scheme://user:password@host
-    .replace(/([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+@/gi, `$1${hidden}@`)
+    // scheme://user:password@host. Start at :// so long strings pasted into
+    // a conversation don't try parsing a scheme at every character.
+    .replace(/(:\/\/[^\s:/@]+:)[^\s@/]+@/g, `$1${hidden}@`)
     // NAME=value where the name says what it is (export AWS_SECRET_ACCESS_KEY=…, PGPASSWORD=…).
-    .replace(/\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTH|CREDENTIALS?)[A-Za-z0-9_]*\s*=\s*)("[^"]*"|'[^']*'|[^\s;&|]+)/gi, `$1${hidden}`)
+    .replace(/\b(?=\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PWD|AUTH|CREDENTIALS?))(\w+\s*=\s*)("[^"]*"|'[^']*'|[^\s;&|]+)/gi, `$1${hidden}`)
     // --password x, --token=x, --api-key x, -p'x' is left: too many flags are called -p.
     .replace(/((?<![\w-])--?(?:password|passwd|token|secret|api[-_]?key|access[-_]?key|auth)(?:=|\s+))("[^"]*"|'[^']*'|[^\s;&|-][^\s;&|]*)/gi, `$1${hidden}`)
     // Shapes of known keys: GitHub, OpenAI and Anthropic, Slack, AWS, Google, JWTs.
     .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-)?[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, hidden)
     // A long unbroken run of key-like characters (32 or more, with letters and digits both) that isn't a
     // path, nor a git commit's 40 lowercase hex (commands name commits all the time).
-    .replace(/(?<![\w/.-])(?=[A-Za-z0-9_\-+=]*\d)(?=[A-Za-z0-9_\-+=]*[A-Za-z])[A-Za-z0-9_\-+=]{32,}(?![\w/.-])/g, (run) => (/^[0-9a-f]{40}$/.test(run) ? run : hidden));
+    .replace(/(?<![\w/.-])[A-Za-z0-9_\-+=]{32,}(?![\w/.-])/g, (run) =>
+      /\d/.test(run) && /[A-Za-z]/.test(run) && !/^[0-9a-f]{40}$/.test(run) ? hidden : run);
 }
 
 function clip(line: string, max: number): string {

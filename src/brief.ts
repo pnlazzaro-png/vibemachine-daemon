@@ -9,11 +9,37 @@ interface SessionBrief {
   tool: string | null;
 }
 
-function excerpt(text: string, limit: number): string {
-  const clean = redactSecrets(text.trim());
+function excerpt(clean: string, limit: number): string {
   // A split emoji would put an unpaired surrogate on the wire. JSONDecoder rejects
   // the whole brief in that case, including the other party's answer.
   return clean.length > limit ? clean.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + "…" : clean;
+}
+
+/** Only the main conversation. A "user" event can also be an internal instruction,
+ * a tool result, or a picture. Apply the same rules to the preview and search,
+ * including redaction before either takes a snippet out of context. */
+export function conversationMessage(store: Store, id: string, json: string) {
+  const event = JSON.parse(json);
+  if (event?.type !== "user" && event?.type !== "assistant") return;
+  if (event.parent_tool_use_id || event.isMeta || event.isSynthetic || event.isSidechain || event.isCompactSummary) return;
+  const role: "user" | "assistant" = event.type;
+  const content: unknown = event.message?.content;
+  const blocks: Array<{ type?: string; name?: string; text?: string }> = Array.isArray(content) ? content.filter((b) => b && typeof b === "object") : [];
+  if (blocks.some((b) => b.type === "tool_result")) return;
+  const parts = typeof content === "string" ? [content] : blocks.flatMap((b) =>
+    b.type === "text" && typeof b.text === "string" ? [b.text] : []);
+  const internal = /^<(?:system-reminder|local-command|command-|task-notification)|^\[(?:Request interrupted|Image:)/;
+  let text = parts.filter((part) => role !== "user" || !internal.test(part.trimStart())).join("\n").trim();
+  if (role === "user" && /^You are (?:working|reviewing another agent's work) in a git worktree/.test(text)) {
+    // A provider can echo the assignment before the queue has linked its session.
+    const prompt = store.taskForSession(id)?.prompt.trim();
+    if (prompt && text.endsWith(prompt)) text = prompt;
+    else text = /\n\n(?:Task|The task was): ([\s\S]*)/.exec(text)?.[1]?.trim() ?? text;
+  }
+  text = redactSecrets(text);
+  const tool = blocks.findLast((b) => b.type === "tool_use" && typeof b.name === "string");
+  const attachment = blocks.some((b) => b.type === "image" || b.type === "attachment");
+  return { role, text, tool: tool?.name, attachment };
 }
 
 export function sessionBrief(store: Store, id: string): SessionBrief {
@@ -33,28 +59,15 @@ export function sessionBrief(store: Store, id: string): SessionBrief {
       if (row.type === "user") break;
       continue;
     }
-    const event = JSON.parse(row.json as string);
-    if (event.parent_tool_use_id || event.isMeta || event.isSidechain) continue;
-    const content: unknown = event.message?.content;
-    const blocks: Array<{ type?: string; name?: string; text?: string }> = Array.isArray(content) ? content.filter((b) => b && typeof b === "object") : [];
-    if (blocks.some((b) => b.type === "tool_result")) continue;
-    const text = (typeof content === "string" ? content : blocks
-      .filter((b) => b.type === "text" && typeof b.text === "string")
-      .map((b) => b.text).join("\n")).trim();
-    if (event.type === "user") {
-      if (/^<(?:system-reminder|local-command|command-|task-notification)|^\[Request interrupted/.test(text)) continue;
-      // Keep the user's words in place of the queue's worktree and review instructions.
-      // A follow-up in the same session should still show its own text.
-      if (text) {
-        const assignment = /^You are (?:working in a git worktree|reviewing another agent's work in a git worktree)/.test(text)
-          ? store.taskForSession(id)?.prompt : undefined;
-        brief.prompt = excerpt(assignment && text.endsWith(assignment) ? assignment : text, 600);
-      }
-      if (text || blocks.some((b) => b.type === "image" || b.type === "attachment")) break;
+    const message = conversationMessage(store, id, row.json as string);
+    if (!message) continue;
+    const { role, text, tool, attachment } = message;
+    if (role === "user") {
+      if (text) brief.prompt = excerpt(text, 600);
+      if (text || attachment) break;
     } else {
       if (!brief.reply && text) brief.reply = excerpt(text, 1200);
-      const tool = blocks.findLast((b) => b.type === "tool_use" && typeof b.name === "string");
-      if (!brief.tool && tool?.name) brief.tool = excerpt(tool.name, 80);
+      if (!brief.tool && tool) brief.tool = excerpt(redactSecrets(tool.trim()), 80);
     }
   }
   return brief;

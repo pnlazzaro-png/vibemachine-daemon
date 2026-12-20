@@ -83,9 +83,9 @@ export function nodeCheck(version: string = process.version): Check {
   return { ok: major >= 24, what: "Node", found: version, fix: "install Node 24 or newer (brew install node)" };
 }
 
-function run(cmd: string, args: string[], timeoutMs = 15_000): { ok: boolean; out: string } {
+function run(cmd: string, args: string[], timeoutMs = 15_000): { ok: boolean; out: string; stdout: string } {
   const r = spawnSync(cmd, args, { encoding: "utf8", timeout: timeoutMs, env: { ...process.env, PATH: toolPath } });
-  return { ok: r.status === 0, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
+  return { ok: r.status === 0, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim(), stdout: (r.stdout ?? "").trim() };
 }
 
 function which(cmd: string): string | null {
@@ -736,6 +736,18 @@ export function restartDaemon(say: (s: string) => void = (s) => console.log(s)):
   say(r.status === 0 ? `restarted ${agent.label}` : `couldn't restart ${agent.label}: ${(r.stderr ?? "").trim()}`);
 }
 
+/** GitHub installers can reach users before the same stable release is on npm.
+ * Never replace a working daemon with an older or unverified registry version. */
+export function compareReleases(installed: string, registry: string): number {
+  const stable = /^\d+\.\d+\.\d+$/;
+  if (!stable.test(installed) || !stable.test(registry)) {
+    throw new Error("Couldn't verify the stable npm release. Kept the installed daemon. Try again later.");
+  }
+  const current = installed.split(".").map(Number);
+  const target = registry.split(".").map(Number);
+  return target[0]! - current[0]! || target[1]! - current[1]! || target[2]! - current[2]!;
+}
+
 /**
  * `vibemachine update`: the newest release, then a restart. A package updates itself through npm
  * (its .env and data live in the data folder, so nothing is lost); a clone pulls, installs and
@@ -753,18 +765,22 @@ export async function update(opts: { dryRun?: boolean; now?: boolean; live?: () 
   if (kind === "package") {
     // The package is vibemachine-daemon; the command it installs is vibemachine. Asking npm about
     // the command's name got a 404, so every update reinstalled and restarted (audit D1).
-    const latest = run("npm", ["view", PACKAGE, "version"], 30_000);
-    const newest = latest.ok ? latest.out.split("\n").pop()!.trim() : null;
-    if (newest && newest === packageVersion) {
-      say(`vibemachine ${packageVersion} is the newest`);
+    const latest = run("npm", ["view", `${PACKAGE}@latest`, "version"], 30_000);
+    // npm writes upgrade notices and configuration warnings to stderr.
+    // Only its complete stdout can identify the release being installed.
+    const newest = latest.ok ? latest.stdout : "";
+    const change = compareReleases(packageVersion, newest);
+    if (change <= 0) {
+      say(change === 0 ? `vibemachine ${packageVersion} is the newest`
+        : `Keeping vibemachine ${packageVersion}. The latest npm release is still ${newest}.`);
       return;
     }
-    say(`vibemachine ${packageVersion}${newest ? ` → ${newest}` : ""}`);
+    say(`vibemachine ${packageVersion} → ${newest}`);
     // Into the prefix this copy runs from, with that prefix's own npm where it has one.
     const prefix = installPrefix();
     const npm = prefix && fs.existsSync(path.join(prefix, "bin", "npm")) ? path.join(prefix, "bin", "npm") : "npm";
     if (!prefix) say(`note: this copy isn't in an npm prefix (${daemonRoot}); installing with the first npm found`);
-    step(npm, ["install", "-g", ...(prefix ? ["--prefix", prefix] : []), `${PACKAGE}@latest`, "--no-fund", "--no-audit"], os.homedir());
+    step(npm, ["install", "-g", ...(prefix ? ["--prefix", prefix] : []), `${PACKAGE}@${newest}`, "--no-fund", "--no-audit"], os.homedir());
     if (!opts.dryRun) {
       let now: string | null = null;
       try {
@@ -772,7 +788,7 @@ export async function update(opts: { dryRun?: boolean; now?: boolean; live?: () 
       } catch {
         /* reported below */
       }
-      if (newest && now !== newest) throw new Error(`npm finished, but ${daemonRoot} is still ${now ?? "unreadable"}: the daemon would keep running the old version`);
+      if (now !== newest) throw new Error(`npm finished, but ${daemonRoot} is still ${now ?? "unreadable"}: the daemon would keep running the old version`);
     }
   } else {
     step("git", ["pull", "--ff-only"]);

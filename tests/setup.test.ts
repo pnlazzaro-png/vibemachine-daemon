@@ -6,7 +6,18 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { config } from "../src/config.js";
-import { codexCheck, installKind, installPrefix, lanAddresses, nodeCheck, otherInstall, pairingTarget, plistDaemonRoot, prefersWifi, projectsFolder, renderPlist, serverAddress, waitForIdle, wifiCheck, type TailscaleInfo, type WifiProbe } from "../src/setup.js";
+import { codexCheck, compareReleases, installKind, installPrefix, lanAddresses, nodeCheck, otherInstall, pairingTarget, plistDaemonRoot, prefersWifi, projectsFolder, renderPlist, serverAddress, waitForIdle, wifiCheck, type TailscaleInfo, type WifiProbe } from "../src/setup.js";
+
+test("update only installs a confirmed newer stable version, including while npm catches up with GitHub", () => {
+  assert.ok(compareReleases("0.3.2", "0.3.1") < 0);
+  assert.equal(compareReleases("0.3.2", "0.3.2"), 0);
+  assert.ok(compareReleases("0.3.9", "0.3.10") > 0);
+  assert.ok(compareReleases("0.9.30", "0.10.0") > 0);
+  assert.ok(compareReleases("1.0.0", "0.10.5") < 0);
+  for (const value of ["", "latest", "0.3.3-rc1", "unexpected response", "0.3.1\n1.0.0", "npm notice\n1.0.0"]) {
+    assert.throws(() => compareReleases("0.3.2", value), /Kept the installed daemon/);
+  }
+});
 
 test("renderPlist: the agent runs the daemon through its launcher, no Node pinned, logging under the data dir", () => {
   const plist = renderPlist("com.vibemachine.daemon", "/Users/x/vibemachine/daemon", "/Users/x/Library/Application Support/VibeMachine/logs", "/Users/x");

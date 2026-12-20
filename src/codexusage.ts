@@ -68,7 +68,8 @@ export function codexLimits(payload: Json, thread: string, at: string): CodexLim
     const w = windows.find((x) => x.minutes === minutes);
     return w ? { utilization: w.utilization, resetsAt: w.resetsAt } : null;
   };
-  return { thread, at, fiveHour: pick(300), sevenDay: pick(7 * 24 * 60) };
+  const fiveHour = pick(300), sevenDay = pick(7 * 24 * 60);
+  return fiveHour || sevenDay ? { thread, at, fiveHour, sevenDay } : null;
 }
 
 /**

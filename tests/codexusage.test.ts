@@ -114,6 +114,69 @@ test("codex usage: who was driving, from the client's name", () => {
   assert.deepEqual(["vibemachine", "codex_work_desktop", "codex_cli_rs", "vm-acp-spike", null].map(codexSource), ["phone", "desktop", "terminal", "other", "other"]);
 });
 
+test("Plan usage follows a real early reset on desktop, ignores late files and survives restart without a fake session", async (t) => {
+  const { SessionManager } = await import("../src/sessions.js");
+  const { statsReport } = await import("../src/stats.js");
+  const { store, dir } = rig();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const manager = new SessionManager(store);
+  const now = Date.now();
+  const later = Math.floor(now / 1000) + 7 * 86400;
+  const read = (ago: number, utilization: number, resetsAt = later): CodexLimits => ({
+    thread: THREAD, at: new Date(now - ago).toISOString(), fiveHour: null, sevenDay: { utilization, resetsAt },
+  });
+  const spoken: number[] = [];
+  manager.on("meter", m => spoken.push(m.utilization));
+  manager.codexLimits(read(9000, 0.73, later - 5 * 86400));
+  manager.codexLimits(read(6000, 0));
+  manager.codexLimits(read(8000, 0.74, later - 5 * 86400));
+  manager.codexLimits(read(5000, 0)); // same reading, newer time
+  manager.codexLimits(read(5500, 0.99));
+  manager.codexLimits({ ...read(100, 0.99), sevenDay: null });
+  manager.codexLimits({ ...read(100, 0.99), at: "not-a-time" });
+  manager.codexLimits(read(-3600000, 1));
+  assert.deepEqual(spoken, [0.73, 0]);
+  assert.equal(store.listSessions(1).length, 0);
+  assert.equal(store.lastEventOfTypeAnywhere("rate_limit_event"), undefined);
+  assert.ok(!store.getSetting("plan.codex")?.includes(THREAD));
+  assert.equal(manager.latestMeter("claude"), null);
+  assert.equal(manager.latestWeek("antigravity"), null);
+  assert.deepEqual(manager.latestWeek("codex"), { utilization: 0, resetsAt: later });
+  store.close();
+
+  const reopened = new Store(path.join(dir, "test.sqlite"));
+  const after = new SessionManager(reopened);
+  after.codexLimits(read(7000, 0.75));
+  assert.deepEqual(after.latestMeter("codex"), { utilization: 0, resetsAt: later, agent: "codex", weekly: true });
+  const stats = statsReport(reopened, { since: at(0), until: new Date(now).toISOString(), bucket: "day" });
+  assert.equal(stats.agents.length, 1);
+  assert.equal(stats.agents[0]?.at, read(5000, 0).at);
+  assert.equal(stats.agents[0]?.five_hour, null);
+  assert.equal(stats.agents[0]?.seven_day?.resets_at, new Date(later * 1000).toISOString());
+  assert.equal(stats.agents[0]?.seven_day?.utilization, 0);
+  reopened.close();
+});
+
+test("phone limits still reach their session, and a later CLI reading replaces them only in account views", async () => {
+  const { SessionManager } = await import("../src/sessions.js");
+  const store = new Store(":memory:");
+  const s = store.insertSession({ id: "a", cwd: "/tmp/app", title: "test", model: null, permission_mode: "default", status: "idle", created_at: at(0) });
+  store.db.prepare("UPDATE sessions SET agent='codex', agent_thread=? WHERE id=?").run(THREAD, s.id);
+  const manager = new SessionManager(store);
+  const phone = { thread: THREAD, at: at(1), fiveHour: { utilization: 0.1, resetsAt: null }, sevenDay: { utilization: 0.2, resetsAt: null } };
+  manager.codexLimits(phone);
+  assert.equal(store.eventsSince(s.id, 0).length, 1);
+  manager.codexLimits({ ...phone, at: at(2), thread: "cli", fiveHour: { utilization: 0.25, resetsAt: null }, sevenDay: null });
+  assert.equal(store.eventsSince(s.id, 0).length, 1);
+  assert.equal(manager.latestMeter("codex")?.utilization, 0.25);
+  assert.equal(manager.latestWeek("codex"), null);
+  assert.equal(new SessionManager(store).latestMeter("codex")?.utilization, 0.25);
+  store.setSetting("plan.codex", "broken");
+  assert.equal(new SessionManager(store).latestMeter("codex")?.utilization, 0.1, "older event-only database fallback");
+  assert.equal(codexLimits({ rate_limits: { primary: { used_percent: 4, window_minutes: 1 } } }, THREAD, at(0)), null);
+  store.close();
+});
+
 test("stats: each agent's share of the span and its own plan's windows, side by side", async () => {
   const { statsReport } = await import("../src/stats.js");
   const { store, file, ledger } = rig();
