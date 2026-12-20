@@ -71,10 +71,19 @@ vibemachine uninstall   # removes the LaunchAgent; --purge removes the data too
 vibemachine help        # every command, including sessions, stats and allow/deny from the terminal
 ```
 
-For [0.3.2](https://github.com/pnlazzaro-png/vibemachine-daemon/releases/tag/v0.3.2)
-specifically, you can also install the GitHub release with
-`npm install -g https://github.com/pnlazzaro-png/vibemachine-daemon/releases/download/v0.3.2/vibemachine-daemon-0.3.2.tgz`.
-On an existing npm installation, follow that command with
+For [0.3.2](https://github.com/pnlazzaro-png/vibemachine-daemon/releases/tag/v0.3.2) specifically, use this verified GitHub download.
+It checks the release before passing the local file to npm.
+
+```sh
+(
+cd "$(mktemp -d)" &&
+curl -fLsS -o vm.tgz https://github.com/pnlazzaro-png/vibemachine-daemon/releases/download/v0.3.2/vibemachine-daemon-0.3.2.tgz &&
+echo "5d4464c6cb5dcf79c458632504a0d1ff09ff0bcc0d565346361abd55d1497b3e  vm.tgz" | shasum -a 256 -c - &&
+npm install -g ./vm.tgz
+)
+```
+
+On an existing npm installation, follow the block with
 `vibemachine restart --when-idle`. From 0.3.2, `vibemachine update` keeps
 the installed package if npm is still on an older version.
 
