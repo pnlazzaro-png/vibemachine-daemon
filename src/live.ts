@@ -220,6 +220,20 @@ export interface Stance {
   orientation: fold.Orientation;
 }
 
+/** Which panel is awake and taking input after a fold, if it is the one we want. */
+function awakePanel(all: fold.Display[], shut: boolean): string | null {
+  if (all.length < 2) return null;
+  const panels = [...all].sort((a, b) => a.area - b.area);
+  const want = shut ? panels[0]! : panels.at(-1)!;
+  return fold.showingOf(all)?.name === want.name && !fold.asleep(want) ? want.name : null;
+}
+
+/** A slow fold can finish while waking the display. Confirm both the pose and the live picture. */
+export function settledFold(to: Stance, angle: number | null, orientation: fold.Orientation | null, all: fold.Display[], picture: string | undefined): boolean {
+  return to.angle !== null && angle === to.angle && orientation === to.orientation &&
+    !!picture && awakePanel(all, to.angle === 0) === picture;
+}
+
 /** After the simulator says its screens changed, this long for it to settle before asking which is lit. */
 const SCREENS_SETTLE_MS = 700;
 /** The side button, pressed to wake a screen that came up dimmed and deaf (the cover, after a fold). */
@@ -393,12 +407,18 @@ export class LiveSimulator {
       const to = fold.moved(from, move);
       if (!to) return angle === null ? { ok: false, reason: "This simulator has no hinge to fold." } : { ok: true };
       this.stillHere();
-      const done = to.angle === null ? await fold.setOrientation(this.udid, to.orientation, false) : await fold.setPose(this.udid, { angle: to.angle, orientation: to.orientation });
+      let done = to.angle === null ? await fold.setOrientation(this.udid, to.orientation, false) : await fold.setPose(this.udid, { angle: to.angle, orientation: to.orientation });
       this.stillHere();
       // A turn changes no screen for another (and vm-live says so if it does); the hinge may.
       if (move === "fold" || move === "unfold") {
         if (to.angle !== null) await this.wake(to.angle === 0);
         await this.look();
+        if (!done && this.picture) {
+          const [actual, turned, all] = await Promise.all([
+            fold.hingeAngle(this.udid), fold.orientation(this.udid), fold.displays(this.udid).catch(() => []),
+          ]);
+          done = settledFold(to, actual, turned, all, this.screen?.name);
+        }
       }
       if (done && this.picture) {
         this.stance = to;
@@ -415,10 +435,7 @@ export class LiveSimulator {
   private async wake(shut: boolean): Promise<void> {
     for (let press = 0; press < 2; press++) {
       const all = await fold.displays(this.udid).catch(() => []);
-      if (all.length < 2) return;
-      const panels = [...all].sort((a, b) => a.area - b.area);
-      const want = shut ? panels[0]! : panels.at(-1)!;
-      if (fold.showingOf(all)?.name === want.name && !fold.asleep(want)) return;
+      if (all.length < 2 || awakePanel(all, shut)) return;
       if (!this.hands?.stdin?.writable) return;
       this.hands.stdin.write(SIDE_BUTTON);
       await new Promise((r) => setTimeout(r, 1200));

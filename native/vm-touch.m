@@ -91,7 +91,9 @@ static void post(uint32_t mask, double x, double y, BOOL down) {
 static void key(uint32_t page, uint32_t usage, BOOL down) {
     IOHIDEventRef event = IOHIDEventCreateKeyboardEvent(NULL, mach_absolute_time(), page, usage, down, 0);
     if (!event) return;
-    IOHIDEventSetSenderID(event, sender);
+    // A key belongs to the device. Sending it as the active touchscreen makes the
+    // simulator ignore Home and hardware typing on a Duo, even when taps work.
+    IOHIDEventSetSenderID(event, nobody);
     IOHIDEventSystemClientDispatchEvent(client, event);
     CFRelease(event);
 }

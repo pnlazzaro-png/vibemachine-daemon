@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FrameParser, keyFor, keyLines, simulatorTarget, textLines, toDisplay, touchLine } from "../src/live.js";
+import { FrameParser, keyFor, keyLines, settledFold, simulatorTarget, textLines, toDisplay, touchLine } from "../src/live.js";
 
 function frame(jpeg: Buffer, micros: bigint, turn: number): Buffer {
   const head = Buffer.alloc(13);
@@ -82,6 +82,34 @@ test("live: only the named keys are keys", () => {
   assert.equal(keyLines("toString"), null);
   assert.equal(keyLines("k 7 4 1"), null);
   assert.equal(keyLines(undefined), null);
+});
+
+test("live: a late fold counts only when the right display is awake and streaming", () => {
+  const closed = { angle: 0, orientation: "portrait" } as const;
+  const cover = { name: "LCD", id: "a", active: true, backlight: "activeOn", area: 1 };
+  const inner = { name: "LCD-1", id: "b", active: false, backlight: "off", area: 2 };
+  const awake = [inner, cover];
+  assert.ok(settledFold(closed, 0, "portrait", awake, cover.name));
+  assert.ok(!settledFold(closed, 0, "portrait", awake, inner.name), "stale picture");
+  assert.ok(!settledFold(closed, 0, "portrait", awake, undefined));
+  assert.ok(!settledFold(closed, 0, "portrait", [inner, { ...cover, backlight: "inactiveOn" }], cover.name));
+  assert.ok(!settledFold(closed, 0, "portrait", [inner, { ...cover, active: false }], cover.name));
+  assert.ok(!settledFold(closed, 0, "portrait", [cover], cover.name), "missing inner display");
+  assert.ok(!settledFold(closed, 0, "portrait", [], cover.name));
+});
+
+test("live: a lit inner screen alone cannot confirm the hinge angle or rotation", () => {
+  const book = { angle: 90, orientation: "portrait" } as const;
+  const panels = [
+    { name: "LCD", id: "a", active: false, backlight: "off", area: 1 },
+    { name: "LCD-1", id: "b", active: true, backlight: "activeOn", area: 2 },
+  ];
+  assert.ok(settledFold(book, 90, "portrait", panels, "LCD-1"));
+  assert.ok(!settledFold(book, 180, "portrait", panels, "LCD-1"));
+  assert.ok(!settledFold(book, 90, "landscape-left", panels, "LCD-1"));
+  assert.ok(!settledFold(book, null, "portrait", panels, "LCD-1"));
+  assert.ok(!settledFold(book, 90, null, panels, "LCD-1"));
+  assert.ok(!settledFold({ ...book, angle: null }, null, "portrait", panels, "LCD-1"));
 });
 
 test("live: vm-touch targets the host architecture with a portable simulator minimum version", () => {
