@@ -67,9 +67,11 @@ const PRICES: [string, Price][] = [
   ["claude-mythos-5-1", { input: 10, output: 50, cacheRead: 0.25, cacheWrite5m: 12.5, cacheWrite1h: 20 }],
   ["claude-fable-5", { input: 10, output: 50, cacheRead: 1, cacheWrite5m: 12.5, cacheWrite1h: 20 }],
   ["claude-mythos-5", { input: 10, output: 50, cacheRead: 1, cacheWrite5m: 12.5, cacheWrite1h: 20 }],
+  ["claude-opus-5-6", { input: 4, output: 20, cacheRead: 0.2, cacheWrite5m: 5, cacheWrite1h: 8 }],
   ["claude-opus-5-5", { input: 4, output: 20, cacheRead: 0.2, cacheWrite5m: 5, cacheWrite1h: 8 }],
   ["claude-opus-5", { input: 5, output: 25, cacheRead: 0.5, cacheWrite5m: 6.25, cacheWrite1h: 10 }],
   ["claude-opus-4", { input: 5, output: 25, cacheRead: 0.5, cacheWrite5m: 6.25, cacheWrite1h: 10 }],
+  ["claude-sonnet-5-6", { input: 2, output: 10, cacheRead: 0.1, cacheWrite5m: 2.5, cacheWrite1h: 4 }],
   ["claude-sonnet-5-5", { input: 2, output: 10, cacheRead: 0.1, cacheWrite5m: 2.5, cacheWrite1h: 4 }],
   ["claude-sonnet-5", { input: 2, output: 10, cacheRead: 0.2, cacheWrite5m: 2.5, cacheWrite1h: 4 }],
   ["claude-sonnet-4", { input: 3, output: 15, cacheRead: 0.3, cacheWrite5m: 3.75, cacheWrite1h: 6 }],
@@ -88,6 +90,28 @@ export function priceFor(model: string): Price | null {
   let best: [string, Price] | null = null;
   for (const entry of PRICES) {
     if (model.startsWith(entry[0]) && (!best || entry[0].length > best[0].length)) best = entry;
+  }
+  return pointRelease(model, best?.[0] ?? null) ?? best?.[1] ?? null;
+}
+
+/**
+ * A point release newer than the table (`claude-opus-5-7` when the table stops at `-5-6`) is priced
+ * as its family's newest listed release under it, not as the bare `claude-opus-5` row the prefix
+ * match would find: Anthropic has kept or cut the price on every point release so far (Opus 5 to
+ * 5.5 to 5.6), so the release before is the closer guess. A new model then costs right on the day
+ * it lands, before anyone adds its row; add the row when its price is published.
+ */
+function pointRelease(model: string, matched: string | null): Price | null {
+  const m = /^(claude-[a-z]+-\d+)-(\d{1,2})(?!\d)/.exec(model);
+  if (!m) return null;
+  const [, family, minor] = m;
+  // Only when the prefix match stopped short of this release (a row for it, or for a dated id under it, wins).
+  if (matched !== null && matched !== family) return null;
+  let best: [number, Price] | null = null;
+  for (const [id, price] of PRICES) {
+    const row = new RegExp(`^${family}-(\\d+)$`).exec(id);
+    const n = row ? Number(row[1]) : NaN;
+    if (n < Number(minor) && (!best || n > best[0])) best = [n, price];
   }
   return best?.[1] ?? null;
 }

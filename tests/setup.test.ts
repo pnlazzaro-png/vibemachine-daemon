@@ -74,7 +74,7 @@ test("serverAddress: the tailnet name only when Serve fronts the port", () => {
   assert.match(serverAddress({ installed: false, running: false, dnsName: null, serving: false }), /^http:\/\//);
 });
 
-test("setup's projects folder: taken as given, asked for when the default has no repos, left alone otherwise", async () => {
+test("setup's projects folder: taken as given, asked for when the default is empty, left alone otherwise", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vm-setup-"));
   const empty = path.join(root, "dev");
   const code = path.join(root, "Code");
@@ -86,10 +86,10 @@ test("setup's projects folder: taken as given, asked for when the default has no
     // Said on the command line: no question.
     assert.equal(await projectsFolder({ projects: code }, empty, answer("unused")), code);
     assert.equal(asked.length, 0);
-    // The default has no repos and someone is there: asked, and the answer taken.
+    // The default has no folders and someone is there: asked, and the answer taken.
     assert.equal(await projectsFolder({}, empty, answer(` ${code} `)), code);
-    assert.match(asked[0]!, /No git repos directly inside .*dev\. Which folder holds your projects\?/);
-    // Return alone, a dry run, nobody at the terminal, or a folder that already has repos: left as it is.
+    assert.match(asked[0]!, /No project folders inside .*dev\. Which folder holds your projects\?/);
+    // Return alone, a dry run, nobody at the terminal, or a folder that already has projects: left as it is.
     assert.equal(await projectsFolder({}, empty, answer("")), null);
     assert.equal(await projectsFolder({ dryRun: true }, empty, answer(code)), null);
     assert.equal(await projectsFolder({}, empty, null), null);

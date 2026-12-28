@@ -14,11 +14,13 @@ import { promptContent, publicAttachment, rewriteEcho, saveAttachments, type Att
 import { frameSheets, isVideo } from "./video.js";
 import { config, toolPath } from "./config.js";
 import type { AttachmentRow, EventRow, SessionRow, SessionStatus, Store } from "./db.js";
+import { historyPage } from "./history.js";
 import { commitsSince, gitHead, type PipelineLine } from "./pipeline.js";
 import type { ActivityEvent, Notification } from "./notifier.js";
 import { isImagePath, PreviewWatcher, type XcodebuildOutcome } from "./preview.js";
 import { previewSummary, projectConfig } from "./project.js";
-import { sessionFolderAllowed } from "./projects.js";
+import { projectPath } from "./projectpath.js";
+import { projectNames, sessionFolderAllowed } from "./projectfolders.js";
 import { clock, fastestShipBefore } from "./stats.js";
 import { askBody, askQuestion, redactSecrets, sessionMeter, weekMeter, sessionNow, stageForPipeline, TurnActivityPacer, TurnTracker, type SessionNow, type StageName } from "./turnactivity.js";
 import { stopUploads } from "./uploads.js";
@@ -88,6 +90,8 @@ interface Live {
 
 /** A session row as the phone sees it: with what the project's preview offers, and the stage it is on. */
 export type SessionInfo = SessionRow & {
+  project_name?: string;
+  project_repo?: boolean;
   preview: ReturnType<typeof previewSummary>;
   now: SessionNow | null;
   /** Its newest picture, for the session list's row (2026-11-10); null with nothing shot. */
@@ -204,15 +208,19 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
   }
 
   list(): SessionInfo[] {
-    return this.store.listSessions().map((row) => this.decorate(row));
+    const names = projectNames(this.store);
+    return this.store.listSessions().map((row) => this.decorate(row, names));
   }
 
   /** No event scans, filesystem access or capture lookups for offscreen history. The
    * phone asks for a full row only when it selects one of these older sessions. */
   history(before?: number) {
     const page = this.store.sessionHistory(before);
-    return { next: page.next, sessions: page.sessions.map(row =>
-      this.checkoutClosed(row) ? { ...row, checkout_closed: true } : row) };
+    const names = projectNames(this.store);
+    return { next: page.next, sessions: page.sessions.map(row => ({
+      ...row, project_name: names.get(row.origin ?? row.cwd),
+      ...(this.checkoutClosed(row) ? { checkout_closed: true } : {}),
+    })) };
   }
 
   get(id: string): SessionInfo | undefined {
@@ -224,16 +232,19 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return this.store.eventsSince(id, since, limit);
   }
 
+  recentEvents(id: string) {
+    return historyPage(this.store, id);
+  }
+
   pendingPermissions(id: string): PermissionRequest[] {
     return [...(this.live.get(id)?.proc.pending.values() ?? [])];
   }
 
-  async create(input: NewSessionInput): Promise<SessionRow> {
+  async create(input: NewSessionInput): Promise<SessionInfo> {
     if (this.closing) throw new RefusedError("The daemon is shutting down.");
-    const cwd = input.cwd;
+    const cwd = projectPath(input.cwd);
     if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new BadRequestError(`cwd is not a directory: ${cwd}`);
-    // The picker lists the repos under PROJECTS_DIR and the Mac's own folder; a request naming any other folder is refused, not obeyed.
-    if (!sessionFolderAllowed(cwd)) throw new BadRequestError(`cwd must be a folder under PROJECTS_DIR (${config.projectsDir}): ${cwd}`);
+    if (!sessionFolderAllowed(cwd, this.store)) throw new BadRequestError("Choose a folder in PROJECTS_DIR or another included project location");
     const id = randomUUID();
     const title = input.title?.trim() || titleFrom(input.prompt) || input.attachments?.[0]?.name || "Untitled";
     const row = this.store.insertSession({
@@ -262,7 +273,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       this.setStatus(id, "failed");
       throw error;
     }
-    return this.store.getSession(id)!;
+    // The create reply can reach the phone after the first socket event. Both must
+    // carry the same project name and checkout information.
+    return this.get(id)!;
   }
 
   private sending = new Set<string>();
@@ -339,6 +352,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     // failed as "couldn't run claude … install Claude Code", and the Mac was kept awake for a
     // turn that never ran), and before an archived session is put back in the list for nothing.
     if (!fs.existsSync(row.cwd)) throw new BadRequestError(`this session's folder is gone: ${row.cwd}`);
+    if (!sessionFolderAllowed(row.cwd, this.store) || (row.origin && !sessionFolderAllowed(row.origin, this.store))) {
+      throw new BadRequestError("Include this project location again before resuming the session");
+    }
     if (row.continue_at) {
       this.store.setContinueAt([id], null);
       this.emit("session", this.get(id)!);
@@ -395,7 +411,18 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       throw new RefusedError("The session stopped before the prompt was sent.");
     }
     if (queued && this.followUps.get(id)?.[0] !== queued) throw new RefusedError("Follow-up cancelled.");
-    live.proc.prompt(promptContent(text, saved, frames));
+    if (fresh && live.interruptWatchdog) {
+      // A Stop tapped as the last turn ended: it was for that turn, and must not end this one.
+      clearTimeout(live.interruptWatchdog);
+      live.interruptWatchdog = null;
+    }
+    try {
+      live.proc.prompt(promptContent(text, saved, frames));
+    } catch (error) {
+      // Refused: no turn has begun, so the next prompt isn't queued behind one that never ends.
+      if (fresh) this.setInTurn(live, false);
+      throw error;
+    }
     if (queued) {
       const pending = this.followUps.get(id)!;
       pending.shift();
@@ -746,6 +773,12 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     this.append(id, { type: "host", subtype: "turn_ended", reason: "interrupted", ts: new Date().toISOString() });
     const row = this.store.getSession(id);
     this.patch(id, { turns: (row?.turns ?? 0) + 1 });
+    // An adapter that never answered the cancel still holds its turn and would refuse the next
+    // prompt: a fresh one takes the conversation up.
+    if (live.proc instanceof CodexSession) {
+      live.restartAfterTurn = false;
+      void this.retire(live);
+    }
     await this.recordCommits(id, live);
     await this.giveBackSimulator(live);
     await live.preview.endTurn(null);
@@ -754,7 +787,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     if (live.restartAfterTurn) {
       live.restartAfterTurn = false;
       void this.retire(live);
-    } else {
+    } else if (!live.retiring) {
       this.armIdle(id, live);
     }
   }
@@ -921,7 +954,9 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       if (!live.retiring) this.clearFollowUps(row.id);
       // A result can still be recording commits or finishing its preview. A later child exit
       // has no outcome of its own and must not briefly mark a failed task ready for review.
-      if (!current || !midTurn) return;
+      // One left "waiting" with no turn on (its prompt was asked between two) has nobody to answer it.
+      const owned = midTurn || !(live.finishing || this.sending.has(row.id) || !["running", "waiting"].includes(current?.status ?? ""));
+      if (!current || !owned) return;
       this.setStatus(row.id, code !== 0 || current.origin ? "failed" : "idle");
     }));
     proc.start();
@@ -1153,9 +1188,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return sessionNow(live.activity?.tracker.state ?? null, [...live.openPipelines.values()], live.lastActivityEnd?.state ?? null);
   }
 
-  private decorate(row: SessionRow): SessionInfo {
+  private decorate(row: SessionRow, names = projectNames(this.store)): SessionInfo {
     const context = this.context(row);
+    const home = row.origin ?? row.cwd;
+    const name = names.get(home);
     return {
+      ...(name ? { project_name: name } : {}),
+      project_repo: fs.existsSync(path.join(home, ".git")),
       ...row, preview: previewSummary(row.cwd), now: this.now(row.id), thumb: this.store.sessionThumb(row.id), trail: this.trail(row),
       context_tokens: context?.tokens ?? null, context_window: context?.window ?? null,
       ...(this.followUps.has(row.id) ? { queued_prompts: this.followUps.get(row.id)!.length } : {}),

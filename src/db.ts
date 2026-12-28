@@ -199,6 +199,16 @@ export class Store {
         json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS events_session ON events(session_id, seq);
+      CREATE INDEX IF NOT EXISTS events_replay ON events(session_id, seq)
+        WHERE type != 'stream_event' AND NOT (type = 'system' AND subtype IS 'thinking_tokens');
+      CREATE INDEX IF NOT EXISTS events_turn_ends ON events(session_id, seq)
+        WHERE type = 'result' OR (type = 'host' AND subtype = 'turn_ended');
+      CREATE INDEX IF NOT EXISTS events_previews ON events(seq) WHERE type = 'preview';
+      CREATE INDEX IF NOT EXISTS events_pictures ON events(session_id, seq) WHERE type IN ('preview','look');
+      CREATE TABLE IF NOT EXISTS send_receipts (
+        device TEXT NOT NULL, operation TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        result TEXT, PRIMARY KEY(device, operation)
+      ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -465,6 +475,12 @@ export class Store {
     return (this.db.prepare(`SELECT count(*) AS n FROM sessions WHERE status IN ('starting', 'running', 'waiting')`).get() as { n: number }).n;
   }
 
+  /** Worktree activity belongs to the original project. Include folders opened before discovery existed. */
+  recentProjects(): { folder: string; used: string }[] {
+    return this.db.prepare(`SELECT COALESCE(origin, cwd) AS folder, max(updated_at) AS used
+      FROM sessions WHERE archived_at IS NULL GROUP BY folder ORDER BY used DESC LIMIT 50`).all() as { folder: string; used: string }[];
+  }
+
   listSessions(limit = 100): SessionRow[] {
     // Keep the first paint small without ever hiding a permission, active turn or timer.
     // The phone also needs to distinguish one session from several, even after a bulk archive.
@@ -595,7 +611,7 @@ export class Store {
     return this.db
       .prepare(
         `SELECT c.* FROM captures c JOIN sessions s ON s.id = c.session_id
-         WHERE s.cwd = ? AND c.screen = ? AND c.kind != 'look' ORDER BY c.created_at DESC LIMIT 1`,
+         WHERE s.cwd = ? AND c.screen = ? AND c.kind != 'look' ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1`,
       )
       .get(cwd, screen) as CaptureRow | undefined;
   }
@@ -605,7 +621,7 @@ export class Store {
     return this.db
       .prepare(
         `SELECT c.* FROM captures c JOIN sessions s ON s.id = c.session_id
-         WHERE s.cwd = ? AND c.screen = ? AND c.kind != 'look' AND c.id != ? ORDER BY c.created_at DESC LIMIT 1`,
+         WHERE s.cwd = ? AND c.screen = ? AND c.kind != 'look' AND c.id != ? ORDER BY c.created_at DESC, c.rowid DESC LIMIT 1`,
       )
       .get(cwd, screen, except) as CaptureRow | undefined;
   }

@@ -37,7 +37,7 @@ Gemini are trademarks of Google.
   sign-in on your Mac. It provides its own pinned Codex runtime by default
   and uses your local Claude Code or Antigravity installation.
   `vibemachine doctor` says which are ready.
-- Your repos in one folder (`~/dev` by default; `PROJECTS_DIR` changes it).
+- A folder for your projects. The primary location defaults to `~/dev`. You can add other locations at any time.
 - Optional: **Tailscale** on the Mac and the phone, to reach the Mac away
   from home. Without it the phone finds the Mac on the same Wi-Fi.
 - Optional: **Xcode** and a simulator, for before-and-after screenshots of
@@ -45,7 +45,68 @@ Gemini are trademarks of Google.
 - Optional: **ffmpeg** (`brew install ffmpeg`), so a video sent from the
   phone, a screen recording say, reaches Claude as sheets of its frames.
 
+## What changed in 0.3.3
+
+The updated iPhone app and Mac companion (API 12) recognize a repeated session, follow-up or queue addition when a reply is lost. Retry from the same phone with the same project, prompt, files and options. After a successful reply you can send the same text again. If the Mac cannot confirm whether it ran, check the Board and queue first. Changing the request can start new work.
+
+The Mac keeps a request digest and receipt in its local database. Older phone builds and earlier companions lack this protection.
+
+Long sessions can load recent messages first. The phone’s Session storage screen lets you review older previews and remove selected media while keeping the transcript. Save wanted files before cleanup.
+
+By default the companion checks for Claude Code updates between turns about every six hours. Set `CLAUDE_AUTO_UPDATE=0` in the companion’s `.env` and restart it to disable those checks.
+
+## Project locations
+
+With daemon API 10, the project picker can search by name or path and browse folders on the paired Mac.
+**Browse Mac folders** shows the primary location and other locations you include. Select an existing
+folder with **Use this folder**, or choose **New folder** to create an empty directory. Neither action starts
+an agent. Use the menu next to a project to give it a display name or pin it. Pins are local to the phone
+and the paired Mac. Saved names and included locations live in the Mac’s database.
+
+Common folders such as `~/Projects`, `~/Developer` and `~/Code` are suggested if they exist. The phone
+asks before including a suggestion. **Choose on Mac** opens a system folder picker on the Mac for
+other locations. You can also manage locations in Terminal without restarting the daemon.
+
+```sh
+vibemachine projects locations
+vibemachine projects add ~/Work
+vibemachine projects
+vibemachine projects remove ~/Work
+```
+
+Only include trusted locations. All paired devices can browse folder names, create subfolders and
+start sessions there. Removing a location leaves files and history in place. Sessions there need an
+included location to accept another prompt. A folder may still be included through another location
+or explicitly listed in `EXTRA_PROJECTS`. These rules select working directories. Agent permissions
+still govern what a running agent may do.
+
+Discovery inspects up to three levels of folders, with a limit of 1,000 directories and 200 detected
+projects per scan. It looks for Git, Xcode, Swift, Node, Python and other common project markers.
+It skips links, hidden folders, backups, builds and dependencies. Use the browser to select a deeper
+folder, a subproject or a project without a manifest. Queue and Team need a Git checkout with a
+commit. For a subfolder inside a checkout, choose the repository root for branch work.
+
 ## Install
+
+For [0.3.3](https://github.com/pnlazzaro-png/vibemachine-daemon/releases/tag/v0.3.3) specifically, use this verified GitHub download.
+It checks the release before passing the local file to npm.
+
+```sh
+(
+cd "$(mktemp -d)" &&
+curl -fLsS -o vm.tgz https://github.com/pnlazzaro-png/vibemachine-daemon/releases/download/v0.3.3/vibemachine-daemon-0.3.3.tgz &&
+echo "85167e20de8378ba4645721508bd81e9183c8a2963fdc5498d584310de967a55  vm.tgz" | shasum -a 256 -c - &&
+npm install -g ./vm.tgz
+)
+```
+
+On an existing npm installation, follow the block with
+`vibemachine restart --when-idle`. From 0.3.2, `vibemachine update` keeps
+the installed package if npm is still on an older version.
+
+For a first installation, run `vibemachine setup` after installing the package.
+The registry can have an earlier version. For a new installation using
+the registry version, run the following commands.
 
 ```bash
 npm install -g vibemachine-daemon
@@ -70,22 +131,6 @@ vibemachine update      # check npm for a newer release and restart when idle
 vibemachine uninstall   # removes the LaunchAgent; --purge removes the data too
 vibemachine help        # every command, including sessions, stats and allow/deny from the terminal
 ```
-
-For [0.3.2](https://github.com/pnlazzaro-png/vibemachine-daemon/releases/tag/v0.3.2) specifically, use this verified GitHub download.
-It checks the release before passing the local file to npm.
-
-```sh
-(
-cd "$(mktemp -d)" &&
-curl -fLsS -o vm.tgz https://github.com/pnlazzaro-png/vibemachine-daemon/releases/download/v0.3.2/vibemachine-daemon-0.3.2.tgz &&
-echo "5d4464c6cb5dcf79c458632504a0d1ff09ff0bcc0d565346361abd55d1497b3e  vm.tgz" | shasum -a 256 -c - &&
-npm install -g ./vm.tgz
-)
-```
-
-On an existing npm installation, follow the block with
-`vibemachine restart --when-idle`. From 0.3.2, `vibemachine update` keeps
-the installed package if npm is still on an older version.
 
 ### From source
 
@@ -147,15 +192,34 @@ turns. The Stats page reads the usage figures in every
 Claude Code transcript on the Mac (`~/.claude/projects`) and Codex's session
 files (`~/.codex/sessions`), from the terminal, the desktop app and Vibe
 Machine alike, plus the turns this daemon runs through Gemini; those
-figures stay on the Mac and the phone. The daemon saves the last reported
-Codex plan windows and the time of that reading. It does not contact your
-provider to refresh them.
+figures stay on the Mac and the phone. The daemon saves the latest reported
+Codex plan windows and the reading time in its local database. Refreshing
+the display reads the saved figures without asking Codex to start a turn.
 
-Version 0.3.2 (API 9) builds a search index of retained Vibe Machine
-prompts and replies, including archived conversations, in the same local
-database. It builds in batches and resumes after a restart. On a compatible
-phone, search by keyword or put a phrase in double quotes to find it in order.
-Results can be incomplete while the first index is building.
+**Archive** hides a session and keeps its history searchable. Each hour the
+Mac checks for preview copies older than seven days. It keeps the last turn
+with pictures in each session, including its before and after images, and
+the newest simulator image of each screen in each project for comparisons.
+The last pictured turn can contain hundreds of photos. Higher-resolution
+originals kept alongside the smaller copies expire separately after three days.
+
+With API 11, **Settings → Session storage** shows the size of the saved
+preview files on the Mac. The automatic cleanup estimate for each session
+uses the same comparison and turn rules as the hourly sweep. A newer pictured
+turn can change it. Review a single session, keep its newest 20
+previews, or clear eligible copies in sessions archived for at least 30
+days. The Mac skips busy sessions and protects project baselines and
+comparisons used by other sessions. Trimming also preserves the matching
+before images. The report counts file sizes, so the free space reported by
+macOS can differ. Save pictures you want to keep before confirming.
+Manual cleanup leaves conversations, usage records, attachments and original
+files in your projects alone.
+
+The iPhone keeps a separate preview cache of up to 256 MiB for pictures and
+clips combined. Entries expire after seven days and the oldest go first when
+the cache fills. Clear this cache from Session storage without changing the
+Mac. After a Mac cleanup, cached copies on other phones can remain until
+cleared or expired.
 
 When upgrading from 0.2.0, the daemon makes an owner-only copy of the old
 database, `vibemachine.sqlite.before-v7`, before changing its structure.
@@ -170,7 +234,8 @@ each. The ones people change:
 
 | Setting | What it does |
 |---|---|
-| `PROJECTS_DIR` | The folder whose repos the phone can start a session in. Sessions can't start anywhere else, but for `MAC_DIR`. |
+| `PROJECTS_DIR` | The primary project location. The queue keeps its worktrees here. |
+| `EXTRA_PROJECTS` | Optional JSON object of display names and exact session folders, such as `{"Mobile":"~/Work/App/Mobile"}`. This grants no browsing rights to the surrounding tree. |
 | `MAC_DIR` | Where a session with no repo runs: a chat, or a task about the Mac itself. The phone lists it first, named after the folder (`Mac` in `DATA_DIR` unless set). The agent asks before it touches anything outside it, as in a repo. |
 | `PERMISSION_MODE` | The mode new sessions start in. `default` sends every permission prompt to the phone. |
 | `DEFAULT_MODEL` | Empty for Claude Code's own default. |
@@ -217,9 +282,24 @@ Because they use Xcode's private simulator interfaces, a future Xcode update
 can break them; if they can't build or stop answering, Live says so and the
 before-and-after screenshots carry on.
 
+## Searching sessions
+
+On API 9 and later, the paired phone can search prompts and replies in
+Vibe Machine sessions, including archived conversations. The daemon builds a
+local SQLite full-text index in batches and resumes after a restart. The
+first search may show partial results while the Mac catches up. It ignores
+tool inputs, tool results, thinking blocks and attachment contents.
+
+The signed `POST /sessions/search` accepts a `query` of up to 512 UTF-16
+code units and a `scope` of `all`, `prompts` or `responses`. Unquoted words
+match prefixes in the same message. Double quotes require a sequence of
+whole words. The response includes an `indexing` flag and one entry in
+`matches` per session with a short excerpt and the event numbers needed
+to navigate between matches. Searching sends no request to an agent.
+
 ## Team sessions and model settings
 
-The iPhone app requires API 7 or later for Team. Pick a Git project with a commit,
+The iPhone app requires API 7 or later for Team. Version 0.3.0 provides API 8. Pick a Git project with a commit,
 choose two signed-in agents and type one assignment. Both providers receive the
 task and can use your plan allowance. The lead takes your model and effort
 settings. The partner starts with its own defaults.
@@ -241,10 +321,10 @@ Your main checkout's uncommitted edits stay there. The daemon never
 merges or pushes a team branch. After a keep or discard, the session is read-only.
 
 The app lists the models and effort levels your Mac offers. For Codex, choose
-GPT-6.3 Astra and Persistent for a long task if both appear in the Mac’s
-catalog. Persistent can consume substantially more usage. Choose it for an
-immediate session or Team lead. Queued work uses defaults. Gemini’s levels
-also vary by model. Some have no effort menu.
+GPT-6.3 Astra and Persistent for a longer task when the Mac offers both.
+Persistent can use considerably more allowance. Use an immediate session
+or a Team lead. Queued work uses defaults. Ultra is available for delegation
+on models that support it. Gemini’s levels also vary by model. Some have no effort menu.
 If the Codex or Gemini adapter cannot confirm your chosen model or effort,
 the prompt stays unsent. Follow-ups sent during a Codex or Gemini turn wait
 on the Mac. Stopping the turn cancels them. They do not survive a daemon restart.
@@ -324,7 +404,7 @@ way it could run `claude` itself. Pair only phones you own, and forget a
 phone you no longer have (Settings in the app, or `vibemachine devices` and
 `vibemachine forget <id>`).
 
-Only start sessions in repos you trust (and only select trusted repos on the
+Only start sessions in folders you trust (and only select trusted folders on the
 New session sheet, which asks Claude Code in that folder for its slash commands).
 In a terminal, Claude Code asks whether you trust a folder the first time you
 open it there. Started from the phone it runs without a terminal and that

@@ -159,3 +159,8 @@ export async function catalogFor(cwd: string): Promise<Catalog | null> {
   const next = refresh(cwd);
   return have?.catalog ?? next;
 }
+
+/** Drop every kept catalog, so the next ask hears the CLI as it is now (after Claude Code updates). */
+export function forgetCatalogs(): void {
+  kept.clear();
+}

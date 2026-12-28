@@ -67,6 +67,8 @@ commands.on("line", (line) => {
   if (m.method === "session/prompt") {
     const prompt = m.params.prompt[0]?.text ?? "";
     received(gemini ? "antigravity" : "codex", prompt);
+    // An adapter wedged on a dead stream: it never answers this turn, nor its cancel.
+    if (prompt.includes("hold-deaf")) return;
     if (prompt.includes("hold-review") || prompt.includes("hold-stop")) {
       const marker = process.env.VM_RECEIPTS + (prompt.includes("hold-review") ? ".review" : ".stop");
       const timer = setInterval(() => { if (fs.existsSync(marker)) held("end_turn"); }, 25);

@@ -77,7 +77,26 @@ test("a signed team run reaches both CLIs, including model-specific effort, and 
     };
     const request = { id: randomUUID(), mode: "compare", cwd: repo, lead: "codex", partner: "claude",
       model: astra, effort: "persistent", prompt: "Test the board", permission: "ask" };
-    assert.ok((await send("/health", 200)).api >= 7);
+    assert.ok((await send("/health", 200)).api >= 12);
+    assert.equal((await fetch(base + "/storage/previews")).status, 401);
+    assert.equal((await fetch(base + "/storage/previews/clean", { method: "POST", body: "{}" })).status, 401);
+    await send("/storage/previews/clean", 400, { mode: "clear", session_id: "invalid" });
+    await send("/storage/previews/clean", 400, { mode: "archived", session_id: "invalid", token: "1".repeat(64) });
+    assert.equal((await fetch(base + "/projects/locations")).status, 401);
+    assert.equal((await fetch(base + "/projects/save", { method: "POST", body: "{}" })).status, 401);
+    const locations = (await send("/projects/locations", 200)).locations;
+    assert.equal(locations[0].cwd, path.dirname(repo));
+    await send("/projects/location", 400, { cwd: root, enabled: true });
+    await send("/projects/browse", 400, { cwd: root });
+    await send("/projects/save", 400, { cwd: repo, create: "../unapproved" });
+    const created = await send("/projects/save", 200, { cwd: path.dirname(repo), create: "New project", name: "Notes" });
+    const nested = path.join(path.dirname(repo), "New project");
+    assert.equal(created.selected, nested);
+    assert.equal(created.projects.find((item: any) => item.cwd === nested)?.name, "Notes");
+    assert.deepEqual((await send("/projects/browse", 200, { cwd: nested })).folders, []);
+    await send("/projects/forget", 200, { cwd: nested });
+    assert.equal(fs.existsSync(nested), true);
+    assert.equal(store.listSessions().length, 0);
     assert.equal((await fetch(base + "/tasks/team", { method: "POST", body: JSON.stringify(request) })).status, 401);
     await send("/tasks/team", 400, { ...request, model: sol });
     await send("/tasks/team", 400, { ...request, model: sol, effort: "ultra" });
@@ -123,8 +142,11 @@ test("a signed team run reaches both CLIs, including model-specific effort, and 
     const changed = await send(`/sessions/${session}/settings`, 200, { model: sol });
     assert.equal(changed.session.effort, null);
     await send(`/sessions/${session}/settings`, 400, { effort: "persistent" });
+    await send("/projects/save", 200, { cwd: repo, name: "Mobile app" });
     // The stand-in acknowledges the RPC but reports a different model. No prompt may go.
     const rejected = await send("/sessions", 201, { cwd: repo, agent: "codex", prompt: "must not run", model: "rejected-model" });
+    assert.equal(rejected.session.project_name, "Mobile app");
+    assert.equal(rejected.session.project_repo, true);
     await waitFor(() => store.getSession(rejected.session.id)?.status === "failed");
     assert.equal(fs.readFileSync(records, "utf8").trim().split("\n").length, 2);
     for (const task of tasks) await send(`/tasks/${task.id}/discard`, 200, {});
@@ -209,24 +231,32 @@ test("a signed team run reaches both CLIs, including model-specific effort, and 
     assert.equal(receipts().at(-1).effort, "persistent");
     assert.equal(receipts().at(-1).prompt, "solo via CLI");
     const beforeGemini = receipts().length;
-    const gemini = { cwd: repo, agent: "antigravity", model: "neon", effort: "xhigh", prompt: "Gemini via ACP" };
+    const gemini = { operation_id: randomUUID(), cwd: repo, agent: "antigravity", model: "neon", effort: "xhigh", prompt: "Gemini via ACP" };
     const fresh = await send("/sessions", 201, gemini);
     const googleId = fresh.session.id;
     await waitFor(() => store.getSession(googleId)?.status === "idle");
     assert.equal(receipts().at(-1).agent, "antigravity");
     assert.equal(receipts().at(-1).effort, "xhigh");
     assert.equal((await send(`/sessions/${googleId}/brief`, 200)).reply, "Gemini finished");
+    // Lose the first response, then sign again after the provider has finished.
+    assert.equal((await send("/sessions", 201, gemini)).session.id, googleId);
+    await send("/sessions", 409, { ...gemini, prompt: "different" });
+    assert.equal(receipts().length, beforeGemini + 1);
     const carbon = await send(`/sessions/${googleId}/settings`, 200, { model: "carbon" });
     assert.equal(carbon.session.effort, null);
     await send("/sessions", 400, { ...gemini, model: "carbon" });
     const orchestrator = await send(`/sessions/${googleId}/settings`, 200, { model: "orchestrator" });
     assert.equal(orchestrator.session.effort, null);
-    await send(`/sessions/${googleId}/prompt`, 202, { prompt: "Continue on orchestrator" });
+    const follow = { operation_id: randomUUID(), prompt: "Continue on orchestrator" };
+    await send(`/sessions/${googleId}/prompt`, 202, follow);
     await waitFor(() => store.getSession(googleId)?.status === "idle");
+    await send(`/sessions/${googleId}/prompt`, 202, follow);
+    assert.equal(store.getSession(googleId)?.status, "idle");
+    assert.equal(receipts().length, beforeGemini + 2);
     assert.equal(receipts().at(-1).model, "orchestrator");
     assert.equal(receipts().at(-1).effort, null);
     await send(`/sessions/${googleId}/settings`, 400, { effort: "medium" });
-    const denied = await send("/sessions", 201, { ...gemini, effort: "high", prompt: "Do not send this at medium" });
+    const denied = await send("/sessions", 201, { ...gemini, operation_id: randomUUID(), effort: "high", prompt: "Do not send this at medium" });
     await waitFor(() => store.getSession(denied.session.id)?.status === "failed");
     assert.equal(receipts().length, beforeGemini + 2);
     assert.equal((await fetch(base + "/sessions/history")).status, 401);
@@ -237,8 +267,54 @@ test("a signed team run reaches both CLIs, including model-specific effort, and 
     assert.equal(history.sessions.find((row: any) => row.id === session).checkout_closed, true);
     assert.ok(history.sessions.every((row: any) => !("trail" in row) && !("thumb" in row)));
     assert.equal((await send("/sessions/history?before=1", 200)).sessions.length, 0);
+    const mediaSession = randomUUID();
+    store.insertSession({ id: mediaSession, title: "Storage check", cwd: repo, model: null, permission_mode: "default",
+      status: "idle", created_at: new Date().toISOString() });
+    const folder = path.join(config.dataDir, "captures", mediaSession);
+    fs.mkdirSync(folder, { recursive: true });
+    const pic = randomUUID();
+    const file = path.join(folder, pic + ".png");
+    fs.writeFileSync(file, "picture");
+    store.insertCapture({ id: pic, session_id: mediaSession, turn: 1, kind: "look", screen: "image", width: 7, height: 7, path: file });
+    const prompt = store.appendEvent(mediaSession, { type: "user", message: { content: "Keep this" } });
+    const look = store.appendEvent(mediaSession, { type: "look", id: "look-" + pic, capture: { id: pic, width: 7, height: 7 } });
+    const endpoint = `/sessions/${mediaSession}/history`;
+    const page = endpoint + "?before=" + (look.seq + 1);
+    assert.equal((await fetch(base + page)).status, 401);
+    await send(endpoint + "?before=0", 400);
+    await send(endpoint + "?before=hi", 400);
+    assert.deepEqual((await send(page + "&pictures=1", 200)).events.map((e: any) => e.seq), [look.seq]);
+    const review = await send("/storage/previews", 200);
+    assert.equal(review.count, 1);
+    assert.ok(!JSON.stringify(review).includes(folder));
+    const clean = { mode: "clear", session_id: mediaSession, token: review.sessions[0].clear.token };
+    await send("/storage/previews/clean", 409, { ...clean, token: "0".repeat(64) });
+    assert.ok(fs.existsSync(file));
+    assert.deepEqual(await send("/storage/previews/clean", 200, clean), { count: 1, bytes: 7, sessions: [mediaSession], skipped: 0 });
+    await send("/storage/previews/clean", 409, clean);
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual((await send(page, 200)).events.map((e: any) => e.seq), [prompt.seq]);
+    assert.equal(store.getSession(mediaSession)?.last_seq, look.seq);
     fs.rmSync(path.join(repo, "answer.txt"));
     assert.equal(git("status", "--porcelain"), "");
+    const task = { cwd: repo, prompt: "Queue once", operation_id: randomUUID() };
+    const [a, b] = await Promise.all([send("/tasks", 200, task), send("/tasks", 200, task)]);
+    assert.equal(a.task.id, b.task.id);
+    assert.notEqual((await send("/tasks", 200, { ...task, operation_id: randomUUID() })).task.id, a.task.id);
+    await send("/tasks", 409, { ...task, prompt: "different" });
+    await send("/tasks", 400, { ...task, operation_id: "bad" });
+    // Simulate a restart after dispatch but before a receipt was finalized.
+    const uncertain = { ...task, operation_id: randomUUID() };
+    const second = new Store();
+    try {
+      second.db.prepare("INSERT INTO send_receipts(device, operation, fingerprint) VALUES (?, ?, ?)")
+        .run(device, uncertain.operation_id, sha256Hex("/tasks\n" + JSON.stringify(uncertain)));
+    } finally {
+      second.close();
+    }
+    await send("/tasks", 409, uncertain);
+    const queued = (await send("/tasks", 200)).tasks.filter((t: any) => t.prompt === task.prompt);
+    assert.equal(queued.length, 2, "only the original and deliberate second task were accepted");
   } finally {
     const closed = once(server, "close");
     server.close();

@@ -28,6 +28,7 @@
 //
 // `release.stop_on_prompt`: a prompt queued while the project's `testflight.sh` is still testing or
 // archiving stops it, so both changes go out in one build (uploads.ts). Off unless the project says so.
+import { projectPath } from "./projectpath.js";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -239,7 +240,7 @@ function scan(dir: string, xcodeDerivedData = path.join(os.homedir(), "Library/D
     }
     for (const d of dirs) {
       const root = path.join(xcodeDerivedData, d);
-      const workspace = plistValue(path.join(root, "info.plist"), "WorkspacePath");
+      const workspace = projectPath(plistValue(path.join(root, "info.plist"), "WorkspacePath") ?? "");
       if (!workspace || !(workspace === cwd || workspace.startsWith(cwd + path.sep))) continue;
       const productsDir = path.join(root, "Build", "Products");
       let configs: string[];

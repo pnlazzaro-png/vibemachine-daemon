@@ -29,6 +29,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { sessionFolderAllowed } from "./projectfolders.js";
+import { projectPath } from "./projectpath.js";
 import { config } from "./config.js";
 import type { Store, TaskRow } from "./db.js";
 import { AGENTS, BadRequestError, type Agent, type SessionInfo, type SessionManager } from "./sessions.js";
@@ -386,7 +388,8 @@ export class QueueManager extends EventEmitter<QueueEvents> {
   }
 
   /** Change a project's rules: only what is named changes. */
-  setRule(cwd: string, raw: unknown): ProjectRule {
+  setRule(named: string, raw: unknown): ProjectRule {
+    const cwd = projectPath(named);
     this.project(cwd);
     const all = this.rules();
     const next = cleanRule(raw, all[cwd] ?? RULE_DEFAULTS);
@@ -455,11 +458,12 @@ export class QueueManager extends EventEmitter<QueueEvents> {
     const prompt = input.prompt.trim();
     if (!prompt) throw new BadRequestError("a task needs a prompt");
     if (input.permission && !(PERMISSIONS as readonly string[]).includes(input.permission)) throw new BadRequestError(`permission must be one of ${PERMISSIONS.join(", ")}`);
-    this.project(input.cwd);
+    const cwd = projectPath(input.cwd);
+    this.project(cwd);
     const title = prompt.split("\n")[0]!.slice(0, 80);
     // Its reviewer is the one named for it, else the project's; "none" says nobody, whatever the project keeps.
-    const reviewer = input.reviewer === "none" ? null : agentOr(input.reviewer ?? undefined, this.rule(input.cwd).reviewer);
-    const task = this.store.insertTask({ id: randomUUID(), cwd: input.cwd, prompt, title, agent: input.agent ?? null, created_at: new Date().toISOString(), permission: input.permission ?? null, reviewer });
+    const reviewer = input.reviewer === "none" ? null : agentOr(input.reviewer ?? undefined, this.rule(cwd).reviewer);
+    const task = this.store.insertTask({ id: randomUUID(), cwd, prompt, title, agent: input.agent ?? null, created_at: new Date().toISOString(), permission: input.permission ?? null, reviewer });
     this.emit("changed");
     this.work = this.work.then(() => this.tick()).catch(() => {});
     return task;
@@ -471,7 +475,8 @@ export class QueueManager extends EventEmitter<QueueEvents> {
    * Persist all assignments together, before starting either agent, including the retry key.
    */
   async team(input: TeamRun): Promise<TaskRow[]> {
-    const { cwd, mode, lead, partner, permission } = input;
+    const { mode, lead, partner, permission } = input;
+    const cwd = projectPath(input.cwd);
     const id = input.id.toLowerCase();
     const prompt = input.prompt.trim();
     if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)) throw new BadRequestError("team id must be a UUID");
@@ -539,15 +544,13 @@ export class QueueManager extends EventEmitter<QueueEvents> {
     return this.store.teamTasks(id);
   }
 
-  /** A folder the queue can work in: a git repository under PROJECTS_DIR, and not a task's own worktree. */
+  /** A folder the queue can work in: a Git root in an included location, and not a task's own worktree. */
   private project(cwd: string): void {
-    const input = { cwd };
-    if (!fs.existsSync(input.cwd) || !fs.statSync(input.cwd).isDirectory()) throw new BadRequestError(`cwd is not a directory: ${input.cwd}`);
-    const root = fs.realpathSync(config.projectsDir);
-    const real = fs.realpathSync(input.cwd);
-    if (real !== root && !real.startsWith(root + path.sep)) throw new BadRequestError(`cwd must be a folder under PROJECTS_DIR (${config.projectsDir}): ${input.cwd}`);
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) throw new BadRequestError(`cwd is not a directory: ${cwd}`);
+    const real = fs.realpathSync(cwd);
+    if (!sessionFolderAllowed(real, this.store)) throw new BadRequestError("Choose a repository in PROJECTS_DIR or another included project location");
     if (real.split(path.sep).includes(WORKTREES)) throw new BadRequestError("a task is queued in its project, not in another task's worktree");
-    if (!fs.existsSync(path.join(input.cwd, ".git"))) throw new BadRequestError("the queue needs a git repository: each task runs on a branch of its own");
+    if (!fs.existsSync(path.join(cwd, ".git"))) throw new BadRequestError("the queue needs a git repository: each task runs on a branch of its own");
   }
 
   /** The mode a task's session starts in: never asking, edits unasked (a "safe" task: its commands
@@ -593,6 +596,7 @@ export class QueueManager extends EventEmitter<QueueEvents> {
     if (this.starting.has(id)) throw new RefusedError("the task is already being started");
     this.starting.add(id);
     try {
+      this.project(task.cwd);
       const agent = by ?? this.takers(task)[0];
       if (!agent) throw new RefusedError("no coding agent is installed and signed in on this Mac");
       const short = task.id.slice(0, 8);
@@ -702,7 +706,11 @@ export class QueueManager extends EventEmitter<QueueEvents> {
           throw new RefusedError("Git could not remove this checkout. Save any uncommitted work on your Mac first.");
         });
       }
-      if (!keep) await run("git", ["-C", cwd, "branch", "-D", branch], { timeout: 15_000 }).catch(() => {
+      if (keep) return;
+      // A checkout removed by hand is still on Git's list, and holds its branch.
+      await run("git", ["-C", cwd, "worktree", "prune"], { timeout: 15_000 }).catch(() => {});
+      const there = await run("git", ["-C", cwd, "for-each-ref", "--format=%(refname)", `refs/heads/${branch}`], { timeout: 15_000 });
+      if (there.stdout.trim()) await run("git", ["-C", cwd, "branch", "-D", branch], { timeout: 15_000 }).catch(() => {
         throw new RefusedError("Git could not delete the task branch. Check it on your Mac.");
       });
     });
@@ -727,6 +735,8 @@ export class QueueManager extends EventEmitter<QueueEvents> {
     // Archiving and adjusting settings can also publish an idle session.
     if (task && BUSY.has(task.status)) {
       const active = task.status === "reviewing" ? task.review_session_id : task.session_id;
+      // The news waited its turn behind other work: a follow-up sent meanwhile is using the checkout.
+      if (this.sessions.busy(s.id)) return;
       if (active === s.id) await this.finish(task, s.status === "failed");
     }
     await this.tick();
@@ -887,6 +897,12 @@ export class QueueManager extends EventEmitter<QueueEvents> {
         await this.start(next.id, agent);
       } catch (err) {
         console.error(`[queue] autopilot couldn't start "${next.title}":`, err instanceof Error ? err.message : err);
+        // Left queued, it would be tried again every tick and hold up every task behind it.
+        if (this.store.getTask(next.id)?.status === "queued") {
+          this.store.updateTask(next.id, { status: "failed", ended_at: this.now().toISOString(),
+            note: err instanceof Error ? err.message.split("\n")[0]!.slice(0, 200) : "could not start" });
+          this.emit("changed");
+        }
       }
       return;
     }

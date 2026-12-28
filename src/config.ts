@@ -96,8 +96,9 @@ export const config = {
   authSkewSeconds: num("AUTH_SKEW_SECONDS", 300),
   /** Pairing codes expire after this long. */
   pairingMinutes: num("PAIRING_MINUTES", 10),
-  /** Where the repos a session can start in live. */
-  projectsDir: expandHome(str("PROJECTS_DIR", "~/dev")),
+  /** Exact named session folders, plus a primary location for discovery and Git worktrees. */
+  extraProjects: str("EXTRA_PROJECTS", "{}"),
+  projectsDir: path.resolve(expandHome(str("PROJECTS_DIR", "~/dev"))),
   /** Where a session with no repo runs (a chat, a task about the Mac itself). Empty: "Mac" in DATA_DIR. */
   macDir: expandHome(str("MAC_DIR", "")),
   /** Also serve the routes over HTTPS on the Wi-Fi (lan.ts), for a phone without Tailscale. */

@@ -16,6 +16,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Store } from "./db.js";
+import { projectPath } from "./projectpath.js";
 import { applyCodexLine, newCodexFile, type CodexFile, type CodexLimits } from "./codexusage.js";
 import { costOf, priceFor } from "./pricing.js";
 
@@ -103,6 +104,7 @@ export function projectRoot(cwd: string): string {
     if (parent === dir) break;
     dir = parent;
   }
+  root = projectPath(root);
   roots.set(cwd, root);
   return root;
 }

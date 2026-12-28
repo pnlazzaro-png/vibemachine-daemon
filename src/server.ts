@@ -8,6 +8,7 @@
 //   GET  /sessions/:id                     session + pending permission prompts
 //   GET  /sessions/:id/brief               {prompt, reply, tool}: bounded text for the selected session
 //   GET  /sessions/:id/events?since=&limit=
+//   GET  /sessions/:id/history?before=&pictures=1   older messages or just picture references
 //   POST /sessions                         {cwd?, prompt, title?, model?, effort?, permission_mode?, attachments?}
 //   POST /sessions/:id/prompt              {prompt, attachments?: [{name, media_type, data (base64)}]}
 //   GET  /catalog?session_id=|cwd=|agent=  {models, commands, at}: what Claude Code offers there (catalog.ts), or Codex
@@ -20,11 +21,16 @@
 //   POST /sessions/:id/archive             {archived?: boolean (default true)} out of the list, or back → {session}
 //   POST /sessions/:id/pipeline            {stage, status, title, detail?, log?}
 //   POST /sessions/:id/preview             screenshot the project's app now
+//   GET  /storage/previews                 review session sizes and eligible preview copies
+//   POST /storage/previews/clean           confirm the exact reviewed set
 //   GET  /captures/:id                     a screenshot (image/png)
 //   GET  /captures/:id/clip                the screen from launch to that shot (video/mp4), when it changed
 //   GET  /attachments/:id                  a file the phone sent with a prompt
 //   GET  /attachments/:id/poster           a video's first frame (image/jpeg), made when first asked for
-//   GET  /projects                         repos a session can start in
+//   GET  /projects                         projects a session can start in
+//   GET  /projects/locations               included and suggested project locations
+//   POST /projects/{browse,save,forget}     browse folders, save or create a project, remove a saved name
+//   POST /projects/{location,choose}        include a suggestion, remove a location or choose on the Mac
 //   GET  /stats?since=&until=&bucket=day|month&project=   the usage ledger for a span (stats.ts)
 //   GET  /tasks                            {tasks, autopilot, projects, report}: every project's queue, what autopilot is
 //                                          doing, each project's rules by its folder ({auto, agent, reviewer}), and what
@@ -46,7 +52,8 @@
 //   GET  /ws                               WebSocket, same signed headers
 //   (any other route)                      404 {error, unknown_route: true, version, api, min_app_api}: this daemon doesn't have it
 //
-// WebSocket, client → server: {"type":"subscribe","session_id","since"} | {"type":"unsubscribe","session_id"}
+// WebSocket, client → server: {"type":"subscribe","session_id","since","recent"?} | {"type":"unsubscribe","session_id"}
+//   With since=0, send a unique string in recent for a bounded snapshot instead of full replay.
 //   {"type":"live_start","session_id"}  the session's simulator, live: {"type":"live","state":"on","simulator"} then
 //                                         each picture as a binary message (a JPEG, upright), until
 //                                         {"type":"live","state":"off","reason"} or {"type":"live_stop"}
@@ -57,6 +64,7 @@
 //                                         {"type":"live","state":"stands","angle","orientation"} says how it stands
 //                                         (at the start and after a move; angle null: no hinge)
 // server → client: {"type":"hello","version","api","min_app_api","sessions"} | {"type":"session","session"} | {"type":"event","session_id","seq","ts","event"}
+//   | {"type":"recent","session_id","request_id","seq","pending","page"} | {"type":"previews_changed","changes"}
 //   | {"type":"meter","utilization","resets_at","agent","weekly"} (the newest usage reading of a plan, from any session:
 //     Claude's, or the ChatGPT plan Codex runs under when `agent` is "codex"; a session's gauge takes its own agent's)
 //                  | {"type":"backlog_done","session_id","seq"} | {"type":"stats_changed"} | {"type":"error","message"}
@@ -68,7 +76,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import path from "node:path";
 import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_VIDEO_BYTES, parseAttachments } from "./attachments.js";
 import { isVideo, poster } from "./video.js";
-import { authenticate, preauthenticate } from "./auth.js";
+import { authenticate, preauthenticate, sha256Hex } from "./auth.js";
 import { EFFORT_LEVELS, RefusedError, UnavailableError } from "./claude.js";
 import { config, packageVersion, toolPath } from "./config.js";
 import type { EventRow, Store } from "./db.js";
@@ -76,8 +84,11 @@ import { saveDiagnostic } from "./diagnostics.js";
 import { Notifier, PUSH_KINDS, pushKinds } from "./notifier.js";
 import { QueueManager } from "./queue.js";
 import { STAGES, STAGE_STATUSES, type PipelineLine, type Stage, type StageStatus } from "./pipeline.js";
-import { clipPath, servedCopy } from "./preview.js";
-import { listProjects, macFolder, sessionFolderAllowed } from "./projects.js";
+import { capturesDir, clipPath, servedCopy } from "./preview.js";
+import { PreviewStorage, ReviewChanged } from "./previewStorage.js";
+import { listProjects, macFolder } from "./projects.js";
+import { browse, changeLocation, chooseLocation, FolderError, forgetProject, locations, saveProject, sessionFolderAllowed } from "./projectfolders.js";
+import { projectPath } from "./projectpath.js";
 import { Live, VIEWER_BEHIND_BYTES, type Viewer } from "./live.js";
 import { detectedPreview, projectConfig } from "./project.js";
 import { findDevice } from "./simulator.js";
@@ -91,7 +102,7 @@ import { execFile } from "node:child_process";
 import { sessionBrief } from "./brief.js";
 import { ConversationSearch } from "./search.js";
 import { ACP_AGENTS, acpAgent, acpCatalog, refreshOffer } from "./codex.js";
-import { trimForRelay } from "./trim.js";
+import { forReplay, historyPage, publicEvent } from "./history.js";
 import type { UsageLedger } from "./usage.js";
 
 const VERSION = packageVersion;
@@ -104,11 +115,14 @@ const VERSION = packageVersion;
  *  6: one-shot continue timers (POST /sessions/continue, sessions.continue_at).
  *  7: paged history, session briefs, model-specific efforts, team runs and queued follow-ups.
  *  8 (2026-12-19): a team run may be `free` (no ask), as a task may.
- *  9: keyword and phrase search over prompts and replies. */
-export const API = 9;
+ *  9: keyword and phrase search over prompts and replies.
+ *  10: project locations, folder browsing and creation, saved projects and recency.
+ *  11: opt-in recent transcript on subscribe, earlier pages and preview storage.
+ *  12: signed operation_id for session, prompt and task retries. */
+export const API = 12;
 export const MIN_APP_API = 1;
 /** The `/sessions/:id/<action>` routes; any other action is a route this daemon doesn't know. */
-const SESSION_ACTIONS = new Set(["brief", "events", "prompt", "settings", "permission", "interrupt", "stop", "preview", "pipeline", "archive"]);
+const SESSION_ACTIONS = new Set(["brief", "events", "history", "prompt", "settings", "permission", "interrupt", "stop", "preview", "pipeline", "archive"]);
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string, readonly extra: Record<string, unknown> = {}) {
@@ -274,10 +288,6 @@ function isLiveOnly(row: EventRow): boolean {
   return row.type === "stream_event" || (row.type === "system" && row.subtype === "thinking_tokens");
 }
 
-function publicEvent(row: EventRow): Json {
-  return { type: "event", session_id: row.session_id, seq: row.seq, ts: row.ts, event: trimForRelay(JSON.parse(row.json)) };
-}
-
 /** Requests that came in on the Wi-Fi listener rather than loopback (and so Tailscale Serve). */
 const viaLan = new WeakSet<http.IncomingMessage>();
 
@@ -287,6 +297,7 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
   // or the tailnet's proxy gives up, minutes later, and every push in between was skipped. So a
   // phone counts as watching only if it has answered a ping lately, and when that was more than a
   // few seconds ago it is asked again, there and then, before a push is held back for it.
+  const storage = new PreviewStorage(store, capturesDir, id => sessions.busy(id));
   const subscriptions = new Map<WebSocket, { deviceId: string; sessions: Set<string>; lastPong: number }>();
   const FRESH_MS = 5_000;
   const PROBE_MS = 2_000;
@@ -326,11 +337,46 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
   const pairing = new PairingGuard();
   const search = new ConversationSearch(store);
 
+  // Reserve before any asynchronous work. If the process dies between dispatch
+  // and recording success, fail closed rather than launching another paid turn.
+  // Store only a digest and a resource ID, never a second copy of the prompt.
+  async function sendOnce<T extends { id: string }>(
+    device: string, path: string, json: Json, run: () => T | Promise<T>, lookup: (id: string) => T | undefined | null,
+  ): Promise<T> {
+    if (json.operation_id === undefined) return run(); // older phones and CLI
+    const operation = requireString(json, "operation_id").toLowerCase();
+    if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(operation)) throw new HttpError(400, "operation_id must be a UUID");
+    const fingerprint = sha256Hex(path + "\n" + JSON.stringify(json));
+    const claim = store.db.prepare("INSERT OR IGNORE INTO send_receipts(device, operation, fingerprint) VALUES (?, ?, ?)")
+      .run(device, operation, fingerprint);
+    if (!claim.changes) {
+      const receipt = store.db.prepare("SELECT fingerprint, result FROM send_receipts WHERE device=? AND operation=?")
+        .get(device, operation);
+      if (receipt?.fingerprint !== fingerprint) throw new HttpError(409, "This send ID belongs to a different request.");
+      if (!receipt.result) throw new HttpError(409, "This send may already be running. Check the session or queue before trying again.");
+      const prior = lookup(String(receipt.result));
+      if (!prior) throw new HttpError(410, "Already accepted. The original item is no longer available.");
+      return prior;
+    }
+    let result: T;
+    try {
+      result = await run();
+    } catch (error) {
+      // Explicit pre-dispatch refusals are safe to correct and retry.
+      if (error instanceof BadRequestError || error instanceof RefusedError || error instanceof UnavailableError || error instanceof HttpError) {
+        store.db.prepare("DELETE FROM send_receipts WHERE device=? AND operation=?").run(device, operation);
+      }
+      throw error;
+    }
+    store.db.prepare("UPDATE send_receipts SET result=? WHERE device=? AND operation=?").run(result.id, device, operation);
+    return result;
+  }
+
   const server = http.createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
       if (err instanceof HttpError) sendJson(res, err.status, { error: err.message, ...err.extra });
       else if (err instanceof RefusedError) sendJson(res, 409, { error: err.message });
-      else if (err instanceof BadRequestError) sendJson(res, 400, { error: err.message });
+      else if (err instanceof BadRequestError || err instanceof FolderError) sendJson(res, 400, { error: err.message });
       else if (err instanceof UnavailableError) sendJson(res, 503, { error: err.message });
       else {
         // The detail stays in the log; a client (on the Wi-Fi, anyone) gets no file paths or stack from it.
@@ -385,10 +431,34 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
     // for it, so an unknown caller can't make the daemon buffer a prompt's worth of attachments.
     const pre = preauthenticate(store, req);
     if (!pre.ok) throw new HttpError(401, pre.reason ?? "unauthorized");
-    const body = await readBody(req, url.pathname === "/sessions/search" ? 4096 : MAX_BODY_BYTES);
+    const body = await readBody(req, (url.pathname.startsWith("/projects/") || url.pathname.startsWith("/storage/")) ? 8192 : url.pathname === "/sessions/search" ? 4096 : MAX_BODY_BYTES);
     const auth = authenticate(store, req, body);
     if (!auth.ok) throw new HttpError(401, auth.reason ?? "unauthorized");
 
+    if (url.pathname === "/storage/previews" && method === "GET") {
+      res.setHeader("cache-control", "no-store");
+      return sendJson(res, 200, await storage.report());
+    }
+    if (url.pathname === "/storage/previews/clean" && method === "POST") {
+      const { mode, token, session_id } = parseJson(body);
+      if ((mode !== "trim" && mode !== "clear" && mode !== "archived")
+        || (mode === "archived" ? session_id !== undefined : typeof session_id !== "string")
+        || typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) {
+        throw new HttpError(400, "Review previews before choosing what to remove.");
+      }
+      try {
+        const result = await storage.clean({ mode, token, ...(typeof session_id === "string" ? { session_id } : {}) });
+        if (result.sessions.length) {
+          const changes = result.sessions.map(id => ({ id, thumb: store.sessionThumb(id) }));
+          const change = JSON.stringify({ type: "previews_changed", changes });
+          for (const ws of subscriptions.keys()) if (ws.readyState === WebSocket.OPEN) ws.send(change);
+        }
+        return sendJson(res, 200, result);
+      } catch (error) {
+        if (error instanceof ReviewChanged) throw new HttpError(409, error.message);
+        throw error;
+      }
+    }
     if (url.pathname === "/sessions/continue" && method === "POST") {
       const { turns, at } = parseJson(body);
       if (!turns || typeof turns !== "object" || Array.isArray(turns) || (at !== null && typeof at !== "number"))
@@ -412,7 +482,43 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
         throw new BadRequestError("Invalid session history cursor.");
       return sendJson(res, 200, sessions.history(value === null ? undefined : Number(value)));
     }
-    if (url.pathname === "/projects" && method === "GET") return sendJson(res, 200, { projects: await listProjects() });
+    // Signed bodies keep local folder paths out of URLs. Never cache a user's project list.
+    if (url.pathname === "/projects" || url.pathname.startsWith("/projects/")) {
+      res.setHeader("cache-control", "no-store");
+      if (url.pathname === "/projects" && method === "GET") return sendJson(res, 200, { projects: await listProjects(store) });
+      if (url.pathname === "/projects/locations" && method === "GET") return sendJson(res, 200, { locations: locations(store) });
+      if (method !== "POST") throw unknownRoute(method, url.pathname);
+      const json = parseJson(body);
+      switch (url.pathname) {
+        case "/projects/location": {
+          if (typeof json.enabled !== "boolean") throw new HttpError(400, "Choose whether to include this location");
+          changeLocation(store, requireString(json, "cwd"), json.enabled);
+          return sendJson(res, 200, { locations: locations(store) });
+        }
+        case "/projects/choose": {
+          const controller = new AbortController();
+          res.once("close", () => controller.abort());
+          const chosen = await chooseLocation(store, controller.signal);
+          return sendJson(res, 200, { locations: locations(store), chosen });
+        }
+        case "/projects/browse": {
+          const offset = json.offset ?? 0;
+          if (typeof offset !== "number") throw new HttpError(400, "Invalid folder page");
+          return sendJson(res, 200, await browse(store, requireString(json, "cwd"), offset));
+        }
+        case "/projects/save": {
+          const alias = json.name === undefined ? undefined : requireString(json, "name");
+          const create = json.create === undefined ? undefined : requireString(json, "create");
+          const selected = projectPath(saveProject(store, requireString(json, "cwd"), alias, create));
+          return sendJson(res, 200, { projects: await listProjects(store), selected });
+        }
+        case "/projects/forget": {
+          forgetProject(store, requireString(json, "cwd"));
+          return sendJson(res, 200, { projects: await listProjects(store) });
+        }
+        default: throw unknownRoute(method, url.pathname);
+      }
+    }
     if (url.pathname === "/agents" && method === "GET") {
       // Who can run a session here: each of the three once it is installed and signed in on this
       // Mac, and none of them required. Antigravity's sign-in can't be seen from outside:
@@ -445,8 +551,8 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       const session = url.searchParams.get("session_id");
       const asked = session ? sessions.get(session)?.cwd : url.searchParams.get("cwd");
       let cwd = config.projectsDir;
-      // As for a session's cwd: only a folder under PROJECTS_DIR, or the Mac's own, is entered.
-      if (asked && fs.existsSync(asked) && fs.statSync(asked).isDirectory() && sessionFolderAllowed(asked)) cwd = fs.realpathSync(asked);
+      // As for a session's cwd: only an included folder is entered.
+      if (asked && fs.existsSync(asked) && fs.statSync(asked).isDirectory() && sessionFolderAllowed(asked, store)) cwd = fs.realpathSync(asked);
       const catalog = await catalogFor(cwd);
       return sendJson(res, 200, catalog ?? { models: [], commands: [], at: null });
     }
@@ -479,7 +585,10 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       const permission = typeof json.permission === "string" && json.permission ? json.permission : null;
       const reviewer = typeof json.reviewer === "string" && json.reviewer ? json.reviewer : null;
       if (reviewer && reviewer !== "none" && !(AGENTS as readonly string[]).includes(reviewer)) throw new HttpError(400, `reviewer must be one of ${AGENTS.join(", ")}, or none`);
-      return sendJson(res, 200, { task: queue.add({ cwd: requireString(json, "cwd"), prompt: requireString(json, "prompt"), agent, permission, reviewer }) });
+      const task = await sendOnce(auth.deviceId!, url.pathname, json,
+        () => queue.add({ cwd: requireString(json, "cwd"), prompt: requireString(json, "prompt"), agent, permission, reviewer }),
+        id => store.getTask(id));
+      return sendJson(res, 200, { task });
     }
     const taskRoute = /^\/tasks\/([0-9a-fA-F-]{36})\/(start|accept|discard|cancel)$/.exec(url.pathname);
     if (taskRoute && method === "POST") {
@@ -631,7 +740,7 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       const agent = optionalString(json, "agent");
       if (agent && !(AGENTS as readonly string[]).includes(agent)) throw new HttpError(400, `agent must be one of ${AGENTS.join(", ")}`);
       const effort = effortOrThrow(optionalString(json, "effort"), agent, model);
-      const row = await sessions.create({
+      const row = await sendOnce(auth.deviceId!, url.pathname, json, () => sessions.create({
         ...(acpAgent(agent) ? { agent: acpAgent(agent)!.id } : {}),
         // No repo named: the Mac's own folder (a chat, or a task about the Mac itself).
         cwd: optionalString(json, "cwd") ?? macFolder(),
@@ -641,7 +750,7 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
         ...(effort ? { effort } : {}),
         ...(optionalString(json, "permission_mode") ? { permissionMode: optionalString(json, "permission_mode")! } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
-      });
+      }), id => sessions.get(id));
       return sendJson(res, 201, { session: row });
     }
 
@@ -650,6 +759,13 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       const id = m[1]!;
       const action = m[2];
       if (action && !SESSION_ACTIONS.has(action)) throw unknownRoute(method, url.pathname);
+      if (action === "history" && method === "GET") {
+        const before = Number(url.searchParams.get("before"));
+        if (!Number.isSafeInteger(before) || before < 1) throw new HttpError(400, "invalid history cursor");
+        if (!store.getSession(id)) throw new HttpError(404, "no such session");
+        res.setHeader("cache-control", "no-store");
+        return sendJson(res, 200, historyPage(store, id, before, url.searchParams.get("pictures") === "1"));
+      }
       const row = sessions.get(id);
       if (!row) throw new HttpError(404, "no such session");
 
@@ -669,7 +785,10 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       if (action === "prompt") {
         const attachments = attachmentsOrThrow(json);
         const prompt = attachments.length > 0 ? (optionalString(json, "prompt") ?? "") : requireString(json, "prompt");
-        await sessions.prompt(id, prompt, attachments);
+        await sendOnce(auth.deviceId!, url.pathname, json, async () => {
+          await sessions.prompt(id, prompt, attachments);
+          return { id };
+        }, prior => ({ id: prior }));
         return sendJson(res, 202, { ok: true });
       }
       if (action === "settings") {
@@ -831,27 +950,37 @@ export function startServer(store: Store, sessions: SessionManager, ledger?: Usa
       }
       const sessionId = typeof msg.session_id === "string" ? msg.session_id : null;
       if (msg.type === "subscribe" && sessionId) {
-        if (!sessions.get(sessionId)) {
+        const session = store.getSession(sessionId);
+        if (!session) {
           ws.send(JSON.stringify({ type: "error", message: "no such session" }));
           return;
         }
         subscriptions.get(ws)?.sessions.add(sessionId);
         const since = Number(msg.since ?? 0) || 0;
-        let last = since;
-        // Backlog in pages, then live. Streaming deltas and thinking counters are left out:
-        // the complete `assistant` lines carry everything they built, and a session's
-        // history is nine parts deltas, which the phone would otherwise replay one by one.
-        for (;;) {
-          const page = sessions.events(sessionId, last, 1000);
-          for (const row of page) if (!isLiveOnly(row)) ws.send(JSON.stringify(publicEvent(row)));
-          if (page.length < 1000) break;
-          last = page[page.length - 1]!.seq;
-        }
         const pending = sessions.pendingPermissions(sessionId);
-        ws.send(JSON.stringify({ type: "backlog_done", session_id: sessionId, seq: sessions.get(sessionId)?.last_seq ?? 0, pending }));
+        const seq = session.last_seq;
+        if (since === 0 && typeof msg.recent === "string" && msg.recent.length > 0 && msg.recent.length <= 64) {
+          // One ordered snapshot on the same socket as the following live events.
+          // The request ID distinguishes A → B → A before the first reply arrives.
+          say({ type: "recent", session_id: sessionId, request_id: msg.recent, seq, pending, page: sessions.recentEvents(sessionId) });
+        } else {
+          // Older apps and incremental reconnects need every intervening event.
+          let last = since;
+          for (;;) {
+            const page = sessions.events(sessionId, last, 1000);
+            for (const row of page) {
+              if (isLiveOnly(row)) continue;
+              const event = forReplay(store, row);
+              if (event) say(event);
+            }
+            if (page.length < 1000) break;
+            last = page[page.length - 1]!.seq;
+          }
+          say({ type: "backlog_done", session_id: sessionId, seq, pending });
+        }
         // The gauge's reading for the account, after the backlog: the session's own history may only
         // hold a reading from a window that has since reset, which would put the needle at zero.
-        const meter = sessions.latestMeter(sessions.get(sessionId)?.agent);
+        const meter = sessions.latestMeter(session.agent);
         if (meter) ws.send(meterMessage(meter));
       } else if (msg.type === "unsubscribe" && sessionId) {
         subscriptions.get(ws)?.sessions.delete(sessionId);

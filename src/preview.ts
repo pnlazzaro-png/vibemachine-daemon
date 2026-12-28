@@ -185,7 +185,7 @@ export const CAPTURE_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
  */
 export function pruneCaptures(store: Store, now: number = Date.now()): number {
   const cutoff = new Date(now - CAPTURE_KEEP_MS).toISOString();
-  const kept = keptForGood(store);
+  const kept = retainedCaptures(store);
   const old = (store.db.prepare(`SELECT id, path FROM captures WHERE created_at < ?`).all(cutoff) as { id: string; path: string }[]).filter(
     (row) => !kept.has(row.id),
   );
@@ -200,14 +200,24 @@ export function pruneCaptures(store: Store, now: number = Date.now()): number {
   return old.length;
 }
 
-/** The captures `pruneCaptures` never deletes, by id. */
-function keptForGood(store: Store): Set<string> {
+/** Scan the small preview index once. Looking up each session in events_session
+ * would read its entire transcript just to find comparison pairs. */
+export function previewComparisons(store: Store) {
+  return store.db.prepare(`SELECT session_id, json_extract(json,'$.turn') AS turn,
+    json_extract(json,'$.before.id') AS older, json_extract(json,'$.after.id') AS newer
+    FROM events WHERE type = 'preview'`).all() as
+    { session_id: string; turn: number | null; older: string | null; newer: string | null }[];
+}
+
+/** Captures exempt from the next automatic sweep. Reuse the same policy when
+ * telling a phone what can age out if the session stays as it is. */
+export function retainedCaptures(store: Store, pairs = previewComparisons(store)): Set<string> {
   const kept = new Set<string>();
   // Each project's newest shot of each screen.
   for (const row of store.db
     .prepare(
       `SELECT id FROM (
-         SELECT c.id, ROW_NUMBER() OVER (PARTITION BY s.cwd, c.screen ORDER BY c.created_at DESC) AS rn
+         SELECT c.id, ROW_NUMBER() OVER (PARTITION BY s.cwd, c.screen ORDER BY c.created_at DESC, c.rowid DESC) AS rn
          FROM captures c JOIN sessions s ON s.id = c.session_id
          WHERE c.kind != 'look'
        ) WHERE rn = 1`,
@@ -217,16 +227,14 @@ function keptForGood(store: Store): Set<string> {
   const lastTurns = store.db
     .prepare(`SELECT session_id, max(turn) AS turn FROM captures GROUP BY session_id`)
     .all() as { session_id: string; turn: number }[];
-  const linesOf = store.db.prepare(
-    `SELECT json_extract(json, '$.before.id') AS before, json_extract(json, '$.after.id') AS after
-     FROM events WHERE session_id = ? AND type = 'preview' AND json_extract(json, '$.turn') = ?`,
-  );
+  const latest = new Map(lastTurns.map(({ session_id, turn }) => [session_id, turn]));
+  for (const { session_id, turn, older, newer } of pairs) {
+    if (turn == null || latest.get(session_id) !== turn) continue;
+    if (older) kept.add(older);
+    if (newer) kept.add(newer);
+  }
   const capturedIn = store.db.prepare(`SELECT id FROM captures WHERE session_id = ? AND turn = ?`);
   for (const { session_id, turn } of lastTurns) {
-    for (const line of linesOf.all(session_id, turn) as { before: string | null; after: string | null }[]) {
-      if (line.before) kept.add(line.before);
-      if (line.after) kept.add(line.after);
-    }
     for (const row of capturedIn.all(session_id, turn) as { id: string }[]) kept.add(row.id);
   }
   return kept;

@@ -62,6 +62,17 @@ test("pricing: the hour's cache write, matching the CLI's own figure", () => {
   assert.equal(priceFor("claude-fable-5")?.cacheRead, 1);
   assert.equal(priceFor("claude-sonnet-5-5")?.cacheRead, 0.1, "its own row, not Sonnet 5's");
   assert.equal(priceFor("claude-sonnet-5")?.cacheRead, 0.2);
+  assert.deepEqual(priceFor("claude-opus-5-6"), { input: 4, output: 20, cacheRead: 0.2, cacheWrite5m: 5, cacheWrite1h: 8 });
+  assert.equal(priceFor("claude-sonnet-5-6")?.cacheRead, 0.1);
+  // A point release newer than the table takes its family's newest listed release, not the bare major's row.
+  assert.deepEqual(priceFor("claude-opus-5-9"), priceFor("claude-opus-5-6"));
+  assert.deepEqual(priceFor("claude-fable-5-3[1m]"), priceFor("claude-fable-5-2"));
+  assert.deepEqual(priceFor("claude-haiku-5-7"), priceFor("claude-haiku-5-5"));
+  // Dated ids still go by their own rows; a date is not a point release.
+  assert.equal(priceFor("claude-haiku-4-5-20251001")?.input, 1);
+  assert.equal(priceFor("claude-opus-4-5-20251101")?.input, 5);
+  assert.equal(priceFor("claude-opus-5-20260101")?.input, 5);
+  assert.equal(priceFor("claude-opus-6"), null, "a new major has no price until it has a row");
   assert.deepEqual(priceFor("claude-haiku-5-5"), { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.2 });
   assert.deepEqual(priceFor("gpt-6.3-astra"), { input: 8, output: 40, cacheRead: 0.4, cacheWrite5m: 8, cacheWrite1h: 8 });
   assert.equal(priceFor("gpt-oss"), null);

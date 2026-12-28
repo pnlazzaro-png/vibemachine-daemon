@@ -32,7 +32,7 @@ rl.on("line", (l) => {
   }
 });
 `, { mode: 0o755 });
-Object.assign(process.env, { CLAUDE_BIN: fake, DATA_DIR: path.join(root, "data"), PROJECTS_DIR: projects, PORT: "3999", LAN: "0", APNS_KEY_ID: "", APNS_KEY_PATH: "", APNS_TEAM_ID: "", PUSH_RELAY: "" });
+Object.assign(process.env, { CLAUDE_BIN: fake, DATA_DIR: path.join(root, "data"), PROJECTS_DIR: projects, EXTRA_PROJECTS: "{}", PORT: "3999", LAN: "0", APNS_KEY_ID: "", APNS_KEY_PATH: "", APNS_TEAM_ID: "", PUSH_RELAY: "" });
 
 const { Store } = await import("../src/db.js");
 const { KeepAwake } = await import("../src/keepawake.js");
@@ -44,12 +44,53 @@ async function waitForExit(store: InstanceType<typeof Store>, id: string) {
   assert.equal(store.getSession(id)?.status, "failed");
 }
 
+test("named session folders outside the projects directory allow only the selected paths", async () => {
+  const { config } = await import("../src/config.js");
+  const { listProjects } = await import("../src/projects.js");
+  const { browse, saveProject, forgetProject, FolderError } = await import("../src/projectfolders.js");
+  const store = new Store(":memory:");
+  const sessions = new SessionManager(store, new KeepAwake(null));
+  const external = path.join(fs.realpathSync(root), "external");
+  const nested = path.join(external, "nested");
+  const sibling = path.join(external, "other");
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(sibling);
+  execFileSync("git", ["init", "-q"], { cwd: external });
+  const previous = config.extraProjects;
+  try {
+    config.extraProjects = JSON.stringify({ External: external, Nested: nested });
+    const listed = await listProjects(store);
+    for (const [name, cwd] of Object.entries({ External: external, Nested: nested })) {
+      assert.equal(listed.find(p => p.name === name)?.cwd, cwd);
+      const row = await sessions.create({ cwd, prompt: "test" });
+      assert.equal(row.cwd, cwd);
+      assert.equal(row.project_name, name);
+      assert.equal(row.project_repo, cwd === external);
+      assert.equal(sessions.get(row.id)?.project_name, name);
+      await waitForExit(store, row.id);
+    }
+    await assert.rejects(browse(store, external, 0), FolderError);
+    assert.throws(() => saveProject(store, external, undefined, "New folder"), FolderError);
+    assert.throws(() => saveProject(store, sibling, "Other"), FolderError);
+    saveProject(store, nested, "Spring Glass");
+    assert.equal(sessions.list().find(s => s.cwd === nested)?.project_name, "Spring Glass");
+    assert.equal((await listProjects(store)).find(p => p.cwd === nested)?.name, "Spring Glass");
+    forgetProject(store, nested);
+    assert.equal(sessions.list().find(s => s.cwd === nested)?.project_name, "Nested");
+    await assert.rejects(sessions.create({ cwd: sibling, prompt: "test" }), /PROJECTS_DIR/);
+  } finally {
+    config.extraProjects = previous;
+    sessions.shutdown();
+    store.close();
+  }
+});
+
 test("a session may start in the Mac's own folder, listed first with no repo, and nowhere else outside PROJECTS_DIR", async () => {
   const { listProjects, macFolder } = await import("../src/projects.js");
   const store = new Store(":memory:");
   const sessions = new SessionManager(store, new KeepAwake(null));
   try {
-    const listed = await listProjects();
+    const listed = await listProjects(store);
     assert.deepEqual(listed.map((p) => [p.name, p.repo]), [["Mac", false], ["thing", true]]);
     assert.equal(listed[0]!.cwd, path.join(root, "data", "Mac"));
     assert.ok(fs.statSync(macFolder()).isDirectory());
@@ -59,6 +100,31 @@ test("a session may start in the Mac's own folder, listed first with no repo, an
     await assert.rejects(sessions.create({ cwd: os.tmpdir(), prompt: "x" }), /PROJECTS_DIR/);
     // The daemon's data beside the Mac's folder is not somewhere to start.
     await assert.rejects(sessions.create({ cwd: path.join(root, "data"), prompt: "x" }), /PROJECTS_DIR/);
+  } finally {
+    sessions.shutdown();
+    store.close();
+  }
+});
+
+test("removing a location blocks the next prompt and keeps its session history", async () => {
+  const { addLocation, changeLocation, saveProject } = await import("../src/projectfolders.js");
+  const store = new Store(":memory:");
+  const sessions = new SessionManager(store, new KeepAwake(null));
+  const location = path.join(fs.realpathSync(root), "More projects");
+  const cwd = path.join(location, "Nested");
+  try {
+    fs.mkdirSync(cwd, { recursive: true });
+    addLocation(store, location);
+    saveProject(store, cwd, "My project");
+    const row = await sessions.create({ cwd, prompt: "First prompt" });
+    await waitForExit(store, row.id);
+    assert.equal(row.project_name, "My project");
+    assert.equal(row.project_repo, false);
+    changeLocation(store, location, false);
+    await assert.rejects(sessions.prompt(row.id, "Must not run"), /Include this project location again/);
+    assert.equal(sessions.list()[0]?.project_name, "My project");
+    assert.equal(sessions.get(row.id)?.cwd, cwd);
+    assert.ok(fs.existsSync(cwd));
   } finally {
     sessions.shutdown();
     store.close();

@@ -17,6 +17,7 @@ import { helper as liveHelper } from "./live.js";
 import { createInterface } from "node:readline/promises";
 import { cliName, config, daemonRoot, defaultDataDir, envFile as configEnvFile, expandHome, packageVersion, toolPath } from "./config.js";
 import type { Store } from "./db.js";
+import { explicitProjects, roots } from "./projectfolders.js";
 
 /** The name on npm. The command it installs is `vibemachine`. */
 export const PACKAGE = "vibemachine-daemon";
@@ -361,9 +362,9 @@ function launchdState(label: string): string | null {
   return r.out.match(/^\s*state = (\w+)/m)?.[1] ?? "loaded";
 }
 
-function gitRepos(dir: string): number {
+function visibleDirectories(dir: string): number {
   try {
-    return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && fs.existsSync(path.join(dir, e.name, ".git"))).length;
+    return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".")).length;
   } catch {
     return -1;
   }
@@ -413,8 +414,11 @@ export async function doctor(store: Store): Promise<Check[]> {
   } else if (!(ts.installed && ts.running && ts.serving)) {
     checks.push({ ok: false, what: "Wi-Fi", found: "off, and no Tailscale: the phone has no way in", fix: "run `vibemachine setup --lan` to serve the phone on this Wi-Fi" });
   }
-  const repos = gitRepos(config.projectsDir);
-  checks.push({ ok: repos > 0, what: "Projects", found: repos < 0 ? `${config.projectsDir} does not exist` : `${repos} git repos under ${config.projectsDir}`, fix: `run \`${cliName} setup --projects <folder>\` with the folder your repos sit directly inside` });
+  const available = roots(store);
+  const named = explicitProjects().size;
+  checks.push({ ok: available.length > 0 || named > 0, optional: true, what: "Projects",
+    found: [...available, ...(named ? [`${named} named folders`] : [])].join(", ") || "no available project locations",
+    fix: `use Browse Mac folders on your phone or run \`${cliName} projects add <folder>\` on your Mac` });
   const phones = store.listDevices().filter((d) => !d.id.startsWith("cli-"));
   checks.push({ ok: phones.length > 0, optional: true, what: "Paired phones", found: phones.length > 0 ? phones.map((d) => d.name).join(", ") : "none yet", fix: "run `vibemachine pair` and scan the code with the app" });
   const apns = !!(config.apns.keyId && config.apns.teamId && config.apns.keyPath);
@@ -470,7 +474,7 @@ export interface SetupOptions {
   lan?: boolean;
   /** `--wifi`: the phone has no Tailscale, so serve the Wi-Fi as well and put its address in the code. */
   wifi?: boolean;
-  /** `--projects <folder>`: where the repos live, kept as PROJECTS_DIR. */
+  /** `--projects <folder>`: the primary project location, kept as PROJECTS_DIR. */
   projects?: string;
   /** `--replace`: take over a LaunchAgent that runs the daemon from another copy (a clone, another prefix). */
   replace?: boolean;
@@ -527,16 +531,12 @@ export async function loadAgent(uid: number, label: string, plistPath: string): 
   return { ok: false, error };
 }
 
-/**
- * The folder the phone lists repos from. Given on the command line it is taken as said; otherwise,
- * when the one in use holds no git repo and someone is at the terminal, they are asked. Null leaves
- * things as they are. A new user whose repos weren't in ~/dev used to reach the phone, tap +, and
- * find nothing, with only "set PROJECTS_DIR in .env" to go on.
- */
+/** The initial project location. Ask at an interactive terminal if the default is empty.
+ * Additional locations can be included later without changing the primary one. */
 export async function projectsFolder(opts: { projects?: string; dryRun?: boolean }, current: string, ask: ((question: string) => Promise<string>) | null): Promise<string | null> {
   let wanted = opts.projects?.trim() ?? "";
-  if (!wanted && ask && !opts.dryRun && gitRepos(current) <= 0) {
-    wanted = (await ask(`No git repos directly inside ${current}. Which folder holds your projects? (Return to leave it) `)).trim();
+  if (!wanted && ask && !opts.dryRun && visibleDirectories(current) <= 0) {
+    wanted = (await ask(`No project folders inside ${current}. Which folder holds your projects? (Return to leave it) `)).trim();
   }
   if (!wanted) return null;
   const folder = path.resolve(expandHome(wanted));
@@ -573,13 +573,12 @@ export async function setup(store: Store, opts: SetupOptions): Promise<void> {
   const nodeOk = nodeCheck();
   if (!nodeOk.ok) throw new Error(`${nodeOk.found}: ${nodeOk.fix}`);
 
-  // Where the repos are, before the daemon is (re)started, so it starts knowing.
+  // Where the projects are, before the daemon is (re)started, so it starts knowing.
   const terminal = process.stdin.isTTY && process.stdout.isTTY ? createInterface({ input: process.stdin, output: process.stdout }) : null;
   try {
     const folder = await projectsFolder(opts, config.projectsDir, terminal ? (q) => terminal.question(q) : null);
     if (folder) {
-      const found = gitRepos(folder);
-      say(`${opts.dryRun ? "would set" : "setting"} PROJECTS_DIR=${folder} in .env (${found > 0 ? `${found} git repos there` : "no git repos directly inside it yet"})`);
+      say(`${opts.dryRun ? "would set" : "setting"} PROJECTS_DIR=${folder} in .env`);
       if (!opts.dryRun) {
         fs.writeFileSync(envFile, setEnvLine(fs.readFileSync(envFile, "utf8"), "PROJECTS_DIR", folder));
         // This run's own checks, further down, should look where the daemon will.

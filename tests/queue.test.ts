@@ -687,3 +687,72 @@ test("teams: replay-safe parallel work, pinned lead settings, explicit hand-off,
     fs.rmSync(root, { force: true, recursive: true });
   }
 });
+
+test("autopilot: a task Git can't start fails, and the one behind it runs", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vm-queue-")));
+  const empty = path.join(root, "empty"), repo = path.join(root, "bloom");
+  for (const dir of [empty, repo]) {
+    fs.mkdirSync(dir);
+    execFileSync("git", ["init", "-q", "-b", "main", dir]);
+    git(dir, "config", "user.email", "t@example.com");
+    git(dir, "config", "user.name", "T");
+  }
+  git(repo, "commit", "-q", "--allow-empty", "-m", "first"); // `empty` has no commit to branch from.
+  const was = config.projectsDir;
+  (config as { projectsDir: string }).projectsDir = root;
+  const store = new Store(":memory:");
+  const queue = new QueueManager(store, new FakeSessions() as unknown as SessionManager, () => ["claude"], 0);
+  try {
+    for (const dir of [empty, repo]) queue.setRule(dir, { auto: true });
+    const bad = queue.add({ cwd: empty, prompt: "Nothing to branch from" });
+    const good = queue.add({ cwd: repo, prompt: "Fine" });
+    queue.setAutopilot({ enabled: true });
+    await queue.drained();
+    await queue.tick();
+    assert.equal(store.getTask(bad.id)!.status, "failed");
+    assert.ok(store.getTask(bad.id)!.note);
+    assert.equal(store.getTask(good.id)!.status, "running");
+  } finally {
+    queue.stop();
+    (config as { projectsDir: string }).projectsDir = was;
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("queue: an additional checkout can supply worktrees, but a removed location or nested folder cannot", async () => {
+  const { addLocation, changeLocation, sessionFolderAllowed } = await import("../src/projectfolders.js");
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vm-extra-checkout-")));
+  const was = config.projectsDir;
+  config.projectsDir = path.join(root, "dev");
+  const other = path.join(root, "Work");
+  const repo = path.join(other, "App");
+  const nested = path.join(repo, "Mobile");
+  fs.mkdirSync(nested, { recursive: true });
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "-c", "user.email=t@example.com", "-c", "user.name=Test", "commit", "--allow-empty", "-qm", "initial");
+  const store = new Store(":memory:");
+  const sessions = new FakeSessions();
+  const queue = new QueueManager(store, sessions as unknown as SessionManager, () => ["codex"], 0);
+  try {
+    addLocation(store, other);
+    assert.throws(() => queue.add({ cwd: nested, prompt: "test" }), /git repository/);
+    const task = queue.add({ cwd: repo, prompt: "test" });
+    changeLocation(store, other, false);
+    await assert.rejects(queue.start(task.id), /included project location/);
+    assert.equal(sessions.made.length, 0);
+    addLocation(store, other);
+    const running = await queue.start(task.id);
+    assert.equal(running.status, "running");
+    assert.equal(sessions.made[0].origin, repo);
+    assert.equal(sessionFolderAllowed(running.worktree!, store), true);
+    sessions.end(running.session_id!);
+    await queue.drained();
+    assert.equal(git(repo, "worktree", "list").split("\n").length, 1);
+  } finally {
+    queue.stop();
+    store.close();
+    config.projectsDir = was;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

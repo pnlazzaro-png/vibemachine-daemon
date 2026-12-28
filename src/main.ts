@@ -1,4 +1,5 @@
 // Entry point: open the store, bring up the session index, serve.
+import { claudeUpdating, startClaudeUpdates } from "./claudeupdate.js";
 import { config } from "./config.js";
 import { Store } from "./db.js";
 import { sweep } from "./housekeeping.js";
@@ -14,7 +15,9 @@ const server = startServer(store, sessions, ledger);
 // Codex's plan limits are in its session files, which the ledger follows: the sessions' gauges hear them from there.
 ledger.on("codexLimits", (limits) => sessions.codexLimits(limits));
 ledger.start();
+const stopClaudeUpdates = startClaudeUpdates(store, (id) => sessions.busy(id));
 const continuations = setInterval(() => {
+  if (claudeUpdating()) return;
   void sessions.runContinuations().catch(error => console.error("Continue timer failed", error));
 }, 5000);
 continuations.unref();
@@ -53,6 +56,7 @@ async function shutdown(signal: string): Promise<void> {
   clearInterval(continuations);
   clearInterval(pruning);
   ledger.stop();
+  stopClaudeUpdates();
   const closed = new Promise<void>((done) => server.close(() => done()));
   const children = sessions.shutdown();
   // A hung tool cannot hold up an update indefinitely. Its exit handler normally completes

@@ -21,7 +21,10 @@
 //   vm devices                    list enrolled devices
 //   vm forget <device-id>
 //   vm sessions
-//   vm projects                   repos a session can start in
+//   vm projects                   projects a session can start in
+//   vm projects locations         show included and suggested project locations
+//   vm projects add <folder>      include this folder and its subfolders, no restart required
+//   vm projects remove <folder>   remove an additional location without deleting its files
 //   vm models <claude|codex|gemini>    list the models and effort levels reported on this Mac
 //   vm new [--agent a] [--model m] [--effort e] <cwd> [-f file]… <prompt…>
 //   vm team <compare|review> <lead> <partner> [--model m] [--effort e] [--may ask|safe|free] [--id uuid] <cwd> <prompt…>
@@ -59,6 +62,7 @@ import WebSocket from "ws";
 import { signingString } from "./auth.js";
 import { cliName, config, packageVersion } from "./config.js";
 import { Store, type TaskRow } from "./db.js";
+import { addLocation, changeLocation, directory, locations } from "./projectfolders.js";
 import { exportDemo } from "./demo.js";
 import { doctor, pairingTarget, printChecks, printPairing, restartDaemon, restartWhenIdle, setup, uninstall, update } from "./setup.js";
 import { statsReport, type StatsQuery } from "./stats.js";
@@ -274,6 +278,18 @@ async function main(): Promise<void> {
   if (cmd === "stats" && !(await daemonAnswers())) return statsWithoutDaemon(rest);
   const store = new Store();
   try {
+    if (cmd === "projects" && rest.length) {
+      const [action, folder] = rest;
+      if (rest.length === 2 && folder && action === "add") {
+        console.log(`Included ${addLocation(store, path.resolve(folder))}`);
+      } else if (rest.length === 2 && folder && action === "remove") {
+        changeLocation(store, directory(path.resolve(folder)) ?? path.resolve(folder), false);
+        console.log("Removed location. Files are unchanged.");
+      } else if (rest.length === 1 && action === "locations") {
+        for (const item of locations(store)) console.log(`${item.primary ? "primary" : item.enabled ? "included" : "suggested"}  ${item.path}${item.available ? "" : " (unavailable)"}`);
+      } else throw new Error(`usage: ${cliName} projects [locations | add <folder> | remove <folder>]`);
+      return;
+    }
     if (cmd === "setup") {
       const at = rest.indexOf("--projects");
       const projects = at >= 0 ? rest[at + 1] : undefined;
